@@ -31,7 +31,7 @@ That is the whole shape: one `Server`, some routes, and `listen`. A handler take
 From your project directory:
 
 ```bash
-epm add echolang/libhttp --git https://github.com/echolang/libhttp --range ^0.2
+epm add echolang/libhttp
 ```
 
 That writes a `#[requires:]` line and vendors the sources. The C shim travels with the module, so you never write a `#[cc:]` yourself.
