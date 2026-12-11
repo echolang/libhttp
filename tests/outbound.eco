@@ -227,12 +227,22 @@ test stop_finishes_a_half_written_response {
     assert($app->live() == 0, 'nothing left counted');
 }
 
+/*
+ * A body more than the kernel takes off the server for a client that reads
+ * nothing, and little enough that what the worker cannot send at once is
+ * under OUTBOUND_CAP. darwin grows the send buffer to 4 MiB; Windows holds a
+ * couple of 64 KiB sends (SEND_STEP in c/win32.c), so 4.6 MB would leave
+ * more than the cap there.
+ */
+#[if: os == windows]
+internal const usize UNREAD_BODY = 3000000;
+#[else]
+internal const usize UNREAD_BODY = 4600000;
+#[end]
+
 #[group: "outbound"]
 test a_client_that_takes_nothing_is_closed_after_the_send_timeout {
-    // more than the kernel takes off the server for a client that reads
-    // nothing (darwin grows the send buffer to 4 MiB), and little enough
-    // that what the worker cannot send at once is under OUTBOUND_CAP
-    string $big = patterned(4600000);
+    string $big = patterned(UNREAD_BODY);
     http::Server $app = bigServer($big);
     thread::handle $srv = serve($app);
     int32 $port = $app->port();
