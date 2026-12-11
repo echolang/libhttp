@@ -87,8 +87,12 @@ _invalid_parameter_handler __cdecl _set_thread_local_invalid_parameter_handler(_
  * The most one send hands Winsock. Its queue takes a whole send while it is
  * below the send buffer, so bounding each one bounds what a client that
  * reads nothing can make the kernel hold, as the send buffer does on POSIX.
+ * About a MiB, as a POSIX kernel holds a few: much less, and what is left
+ * of a response of a few MiB passes OUTBOUND_CAP, so the worker writes it
+ * itself, blocked, instead of handing it to the reactor. The same size as
+ * the Echo side's FILE_CHUNK.
  */
-#define SEND_STEP (64 * 1024)
+#define SEND_STEP (1024 * 1024)
 
 /* the last failure of this thread: a WSA or Win32 code, what errno is in posix.c */
 static _Thread_local int g_code;
