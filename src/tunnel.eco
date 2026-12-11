@@ -65,6 +65,14 @@ public class RawConn
         $this->early = $early;
         $this->shut = atomic<bool>(false);
         $this->peer = $peer;
+
+        // darwin and Windows have no send that does not wait on a blocking
+        // socket, and each one could wait out the 10 s send timeout past
+        // `write`'s deadline. The fd never goes back to HTTP, so it stays
+        // non-blocking; `read` waits on its own either way
+        if (http_dontwait_sends() == 0) {
+            http_set_blocking($fd, 0);
+        }
     }
 
     /**

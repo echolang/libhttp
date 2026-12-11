@@ -1,5 +1,5 @@
 /**
- * C symbols from c/posix.c. One block: a C symbol may only appear once
+ * C symbols from c/posix.c, or c/win32.c on Windows. One block: a C symbol may only appear once
  * per module.
  */
 
@@ -28,6 +28,8 @@ internal extern {
     function http_ev_drop(int32 $ev, int32 $fd) : int32;
     function http_ev_wait(int32 $ev, ptr<int32> $fds, int32 $max, int32 $ms) : int32;
     function http_close(int32 $fd) : int32;
+    function http_close_file(int32 $fd) : int32;
+    function http_ev_close(int32 $ev) : int32;
     function http_finish(int32 $fd) : int32;
     function http_shut_write(int32 $fd) : int32;
     function http_shut_both(int32 $fd) : int32;

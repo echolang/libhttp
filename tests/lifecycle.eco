@@ -356,10 +356,10 @@ internal class Done
     }
 }
 
-internal function listenInBackground(http::Server $app, Done $done) : thread::handle
+internal function listenInBackground(http::Server $app, Done $done, int32 $at = 0) : thread::handle
 {
     thread::handle $t = guard thread::spawn(function() : void {
-        result<int32, http::Error> $r = $app->listen('127.0.0.1', 0);
+        result<int32, http::Error> $r = $app->listen('127.0.0.1', $at);
         int32 $port = guard $r else ($e) {
             $done->returned->store(true);
             return;
@@ -456,6 +456,36 @@ test a_stopped_server_listens_again {
 
     assert($one->starts('HTTP/1.1 200 '), 'the first run');
     assert($two->starts('HTTP/1.1 200 '), 'the second run');
+}
+
+#[group: "net"]
+test a_stopped_server_listens_again_on_its_own_port {
+    http::Server $app = plainServer();
+
+    thread::handle $first = serve($app);
+    int32 $port = $app->port();
+
+    // the server hangs up first, so its side of the connection is left in TIME_WAIT
+    string $one = exchange($port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+
+    $app->stop();
+    $first->join();
+
+    Done $done = Done();
+    thread::handle $second = listenInBackground($app, $done, $port);
+    int32 $bound = waitPort($app);
+    string $two = '';
+
+    if ($bound == $port) {
+        $two = exchange($port, PLAIN_GET);
+    }
+
+    $app->stop();
+    $second->join();
+
+    assert($one->starts('HTTP/1.1 200 ') && $one->contains('Connection: close\r\n'), 'served, and hung up');
+    assert($bound == $port, 'bound the same port again');
+    assert($two->starts('HTTP/1.1 200 '), 'and serves on it');
 }
 
 #[group: "net"]

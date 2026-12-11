@@ -272,3 +272,60 @@ test a_tunnel_counts_as_a_connection {
     assert($refused->starts('HTTP/1.1 503 '), 'an open tunnel holds its connection slot');
     assert($ended && $after->starts('HTTP/1.1 200 '), 'and gives it back when it ends');
 }
+
+/**
+ * How a tunnel write to a client that reads nothing ended, set from the
+ * tunnel's thread: 1 it went, 2 it failed. `$took` in milliseconds.
+ */
+#[atomic]
+internal class WriteEnd
+{
+    public atomic<int32> $how;
+    public atomic<int64> $took;
+
+    public constructor()
+    {
+        $this->how = atomic<int32>(0);
+        $this->took = atomic<int64>(0);
+    }
+}
+
+#[group: "net"]
+test a_tunnel_write_keeps_its_deadline {
+    WriteEnd $end = WriteEnd();
+    http::Server $app = http::Server();
+
+    $app->workers(1);
+    $app->get('/tunnel', function(http::Request $req) : http::Response {
+        return http::Response(tunnel: function(http::RawConn $raw) : void {
+            string $lots = patterned(16000000);
+            time::instant $start = time::instant::now();
+            bool $ok = $raw->write($lots, 200);
+
+            $end->took->store($start->elapsed()->as_millis() as int64);
+
+            if ($ok) {
+                $end->how->store(1);
+            } else {
+                $end->how->store(2);
+            }
+        });
+    });
+
+    thread::handle $srv = serve($app);
+    http::Conn $slow = narrowClient($app->port());
+    bool $sent = $slow->writeAll(TUNNEL_ASK);
+    int32 $waited = 0;
+
+    while ($end->how->load() == 0 && $waited < 20000) {
+        thread::sleep(10);
+        $waited = $waited + 10;
+    }
+
+    $app->stop();
+    $srv->join();
+
+    assert($sent, 'asked for the tunnel');
+    assert($end->how->load() == 2, 'a client that reads nothing fails the write');
+    assert($end->took->load() < 2000, 'by its own deadline, not the socket send timeout');
+}

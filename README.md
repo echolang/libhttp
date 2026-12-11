@@ -2,7 +2,7 @@
 
 Echo's standard library has files, streams, and threads. It does not have sockets. Sometimes your program still needs to *be* the HTTP server. This module is that missing piece: a listen socket, reactors, a worker pool, and a route table, with `Request` and `Response` as ordinary values.
 
-The C is a small POSIX shim (`bind` / `listen` / `accept` / `recv` / `send`, and kqueue or epoll). Parsing, routing, the reactors, and the threads are Echo. There is no libcurl in here, and there is no TLS. libcurl is the client. This is the other direction.
+The C is a small socket shim (`bind` / `listen` / `accept` / `recv` / `send`, and kqueue, epoll or wepoll). Parsing, routing, the reactors, and the threads are Echo. There is no libcurl in here, and there is no TLS. libcurl is the client. This is the other direction.
 
 ## A complete pass
 
@@ -24,7 +24,7 @@ int32 $port = guard $app->listen('127.0.0.1', 8080) else ($e) {
 
 That is the whole shape: one `Server`, some routes, and `listen`. A handler takes a `Request` and returns a `Response`.
 
-`listen` binds, starts the workers, and runs the server on the calling thread. It returns the bound port after `stop()`, or an `Error` if bind failed. Port `0` is ephemeral, which is how the tests find a free one.
+`listen` binds, starts the workers, and runs the server on the calling thread. It returns the bound port after `stop()`, or an `Error` if bind failed. Port `0` is ephemeral, which is how the tests find a free one. A host with a colon is IPv6 (`::1`, `2001:db8::1`). Names and IPv4 stay IPv4; `listen('', port)` is the IPv4 wildcard.
 
 ## Installing
 
@@ -36,7 +36,7 @@ epm add echolang/libhttp
 
 That writes a `#[requires:]` line and vendors the sources. The C shim travels with the module, so you never write a `#[cc:]` yourself.
 
-POSIX only: darwin and linux, matching Echo's supported targets. There is no Winsock in v1.
+It runs on darwin, linux and Windows x86_64: every target Echo ships a prebuilt for. The C underneath is POSIX sockets on the first two and Winsock on Windows.
 
 ## Routes
 
@@ -262,7 +262,7 @@ Over HTTP/1.1 that goes out chunked, and the connection is kept. An HTTP/1.0 cli
 return Response(stream: $fn, length: 1048576);
 ```
 
-`write` buffers up to 4 KiB and sends when that fills. `flush` sends what is buffered now, which is what server-sent events need after each message:
+`write` buffers up to 4 KiB and sends when that fills. `flush` sends what is buffered now. A short stream of events can be written this way, but a stream that stays open belongs on an outlet (see [Server-sent events](#server-sent-events)), because this one holds a worker the whole time:
 
 ```echo
 $app->get('/events', function(Request $req) : Response {
@@ -291,11 +291,50 @@ Files are a stream with a known length:
 return Response(file: '/srv/site/index.html');
 ```
 
-That opens the file, sets `Content-Length` from its size and `Content-Type` from its extension, and streams it from disk in 64 KiB reads. A missing file or a directory is a 404, and one the process may not read is a 403, decided when the `Response` is built. The path is used as given. Keeping a request from naming something outside what you meant to serve (`..`, an absolute path) is the handler's job. Note that a `{path*}` param is percent-decoded, so `%2F` arrives as a real slash and `..` passes through as sent. A path with a NUL in it, which a decoded `%00` can put there, is a 404 rather than the file the name stops at.
+That opens the file, sets `Content-Length` from its size and `Content-Type` from its extension, and sends it with `sendfile(2)`, straight from the page cache to the socket (a platform without it gets 64 KiB reads and writes instead). Windows has no `sendfile`, so there the file is read at its offset and sent, up to 256 KiB a step. From 64 KiB up, a client that stops taking bytes does not keep the worker: what the socket takes goes at once, and the rest of the file is finished by the reactor as the client makes room, the same as a big buffered response (see [Threads](#threads)). A missing file or a directory is a 404, and one the process may not read is a 403, decided when the `Response` is built. The path is used as given. Keeping a request from naming something outside what you meant to serve (`..`, an absolute path) is the handler's job. Note that a `{path*}` param is percent-decoded, so `%2F` arrives as a real slash and `..` passes through as sent. A path with a NUL in it, which a decoded `%00` can put there, is a 404 rather than the file the name stops at.
+
+A slice of a file is the same constructor with `offset` and `length`. The status stays 200 until the handler sets it, so a 206 is one assignment. `Content-Range` is set from the slice. A slice past the end is 416 with `Content-Range: bytes */size`. There is no `Range` header parser: reading that off the request and picking the slice is the handler's job.
+
+```echo
+$app->get('/clip', function(Request $req) : Response {
+    Response $r = Response(file: '/srv/clip.bin', offset: 100, length: 100);
+    $r->status = 206;
+    return $r;
+});
+```
 
 A HEAD, or a status that never has a body, sends the head and never runs the callback. A HEAD keeps the length when there is one.
 
-A stream runs on the worker that answered the request, and holds it until the callback returns. A websocket does not; see [WebSockets](#websockets). So `workers` is also how many streams can run at once. It runs after the handler and every middleware have returned, so a middleware that times `$next->run` measures the handler, not the transfer. A stream's `$body` is ignored, and `$res->streamed()` says which kind a response is. The `Writer` only works during the callback. Keep no copy of it past the callback's return.
+A stream (other than a file) runs on the worker that answered the request, and holds it until the callback returns. An outlet and a websocket do not; see [Server-sent events](#server-sent-events) and [WebSockets](#websockets). So `workers` is also how many streams can run at once. It runs after the handler and every middleware have returned, so a middleware that times `$next->run` measures the handler, not the transfer. A stream's `$body` is ignored, and `$res->streamed()` says which kind a response is. The `Writer` only works during the callback. Keep no copy of it past the callback's return.
+
+## Server-sent events
+
+An event stream that stays open for minutes or hours should not hold a worker the whole time. `Response(events:)` writes the head, hands an `Outlet` to `onOpen`, and parks the connection on the reactor, the same way an open websocket waits there. Anything that keeps the outlet sends to it later, from any thread:
+
+```echo
+Feed $ticks = Feed();
+Watchers $watching = Watchers();    // your own #[atomic] set of outlets
+
+$ticks->onOpen(function(Outlet $o) : void {
+    $watching->add($o);
+    $o->send(Event('{"hello":true}', $event: 'welcome'));
+});
+$ticks->onClose(function(Outlet $o) : void {
+    $watching->remove($o);
+});
+
+$app->get('/ticks', function(Request $req) : Response {
+    return Response(events: $ticks);
+});
+```
+
+`Event` is one message: `data` (each of its lines goes out as a `data:` line), and optionally `event`, `id` and `retry`. `send` answers false once the outlet is closed, the client is gone, or a send failed. `comment` sends a line clients ignore. `close` sends the last chunk and ends the connection; `onClose` runs once, shortly after, on a worker. `open()` says whether a send still reaches anyone. `$o->request` is the request that opened the stream, and `id()` a number no other outlet or socket of this `listen` has.
+
+The head says `text/event-stream` and `Cache-Control: no-store` unless the response set them, and `X-Accel-Buffering: no` so a proxy does not hold events back. Over HTTP/1.1 each send is one chunk; HTTP/1.0 gets the bytes as they are and the close ends the stream. A HEAD gets the head alone and opens nothing.
+
+A client of an event stream sends nothing more, so the reactor watches the connection for its end: the moment the client closes it, `onClose` runs, without waiting for the next send to fail. Every `beatInterval` (15 seconds by default, `$app->beatInterval(duration)`, zero for none) the reactor has a worker send a `: beat` comment, which keeps proxies from timing a quiet stream out. `stop()` closes every outlet and runs its `onClose` before `listen` returns.
+
+A send goes out on the calling thread under the outlet's own lock, with the same 10 second send timeout as anything else. Sending to many clients from a request handler therefore waits on the slowest of them; hand broadcasts to a thread of your own.
 
 ## WebSockets
 
@@ -432,6 +471,54 @@ The callback runs on a thread of its own, so the worker goes back to the pool at
 - **The callback always runs exactly once.** When the server is stopping, or no thread can be started, it runs on the worker with the tunnel already closed, so whatever it holds (an upstream connection, a counter) is let go by the same code.
 - **`stop()` closes every open tunnel**, and `listen` returns only once each callback has. A tunnel counts toward `maxConnections` until its callback returns.
 
+A tunnel costs a thread for as long as it is open, and a proxy copying both ways usually spends a second one. `Response(handoff:)` below is the same takeover without any thread, for a proxy that runs an event loop of its own. Tunnels stay as they are for code that wants to block.
+
+## Handoff
+
+`Response(handoff:)` gives the connection itself to code that already has an event loop. The callback runs inline on the worker, nothing of the response is written, and the worker goes back to the pool as soon as it returns. No thread is started:
+
+```echo
+$app->get('/ws', function(Request $req) : Response {
+    return Response(handoff: function(Handoff $h) : void {
+        int32 $fd = $h->take();
+
+        // your own loop, captured: it gets the fd, early, and the rest of $h
+        $loop->adopt($fd, $h);
+    });
+});
+```
+
+`take()` answers the fd, once. From then on it is yours: it has left the reactor, it no longer counts toward `maxConnections`, and libhttp never reads, writes, or closes it. It comes as libhttp keeps every connection, blocking with 10 second send and receive timeouts, so switch it to non-blocking for your loop. Leave the timeouts and other socket options alone: `resume` only makes it blocking again, it does not set them back. A callback that returns without calling `take()` leaves the connection to libhttp, which closes it with the lingering close any last response gets. Call `take()` inside the callback: afterwards it answers -1.
+
+What the handoff knows, all read-only:
+
+- **`early`**: bytes already read past this request. After an upgrade request, the client's first bytes of the new protocol. On a kept connection, the next pipelined request. Use them before anything off the socket.
+- **`keep`**: whether the connection may stay open after this response. The decision libhttp makes for its own: the client asked (HTTP/1.1 unless `Connection: close`, HTTP/1.0 only with `Connection: keep-alive`), `maxRequests` is not reached, and the server is not stopping.
+- **`headers`**: the response's headers after every middleware ran, so a layer that adds `X-Request-Id` or a CORS header reaches what you write.
+- **`method`**, **`version`**, **`peer`**, **`served`** (requests already answered on this connection before this one), and **`idle`** (`idleTimeout` in seconds).
+
+When you answered the request and the connection may be kept, give it back:
+
+```echo
+$h->resume($rest);
+```
+
+`resume` works from any thread, and takes no lock, so resumes from many loop threads never queue on each other. libhttp makes the fd `take()` handed out blocking again, counts it again, and parks it on the reactor it came from, as if a worker had just written a kept response. `$rest` is whatever you read past the end of your exchange, `early` you never used included. It is read before the socket, so a whole request in it is served right away. A connection that may not be kept (`keep` is false, so the head you wrote said `Connection: close`) gets the lingering close instead, and once the server is stopping every resume closes the fd. Either way it is libhttp's again. Only one `resume` counts, and only after a `take`. A field of the handoff cannot be passed straight to its own `resume`; copy it into a local first.
+
+`stop()` does not wait for taken connections: they are yours, not the server's. A `resume` that comes after the stop closes the fd. `Response::hands()` says whether a response is a handoff, for a middleware that meters what it passes.
+
+### Writing the head yourself
+
+The taker writes the response, so libhttp exports how it writes its own, and the bytes match exactly:
+
+```echo
+string $out = $h->head(200, $headers, $length);    // the head for this request
+string $piece = chunk($bytes);                      // one chunk of a chunked body
+string $end = lastChunk();                          // 0, CRLF, CRLF
+```
+
+`head` is the status line with libhttp's reason phrase, your headers minus the framing ones (`Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`) and any a CR, LF, or NUL would break, a `Date` unless you set one, then the framing and `Connection`. A `$length` of 0 or more is `Content-Length`. -1 is a body whose length you do not know: chunked over HTTP/1.1, and over HTTP/1.0 a body that ends at the close, so that head says `Connection: close` and you close after it. `Handoff::head` fills in `keep`, `version` and `idle` and knows a HEAD has no body to frame. Outside a handoff, `head($status, $headers, $length, $keep, $version, $idleSecs)` is the same function with everything spelled out. `chunk('')` is empty, never the last chunk by accident.
+
 ## Headers and query
 
 **An `array` with a linear scan. Not a `map<string, string>`.** A map would compile. It would also hash exact bytes (so case-insensitive lookup would allocate a lowercase key on every insert *and* every read), drop every `Set-Cookie` after the first, and `get` would assert on a miss, which is gone in a release build.
@@ -447,7 +534,7 @@ array<string> $cookies = $req->headers->all('cookie');
 
 ## Threads
 
-`listen` runs two kinds of thread. Reactors own every connection that is idle or still sending its request, and wait on all of them at once (kqueue on darwin, epoll on linux). The calling thread becomes the first reactor, and the rest get threads of their own. They all accept from the one listen socket, and a connection stays on the reactor that accepted it. Once a request is complete, it goes into one queue that every worker takes from, so any free worker answers any reactor's request. The pool's default size is `thread::concurrency()`, at least one. There is one reactor per four workers by default, never more reactors than workers.
+`listen` runs two kinds of thread. Reactors own every connection that is idle or still sending its request, and wait on all of them at once (kqueue on darwin, epoll on linux, [wepoll](https://github.com/piscisaureus/wepoll) on Windows). The calling thread becomes the first reactor, and the rest get threads of their own. They all accept from the one listen socket, and a connection stays on the reactor that accepted it. On linux a new connection wakes one waiting reactor (`EPOLLEXCLUSIVE`), not all of them; kqueue and wepoll have no such flag, so on darwin and Windows every reactor hears of it and the ones that lose the race to accept move on. Once a request is complete, it goes into one queue that every worker takes from, so any free worker answers any reactor's request. The pool's default size is `thread::concurrency()`, at least one. There is one reactor per four workers by default, never more reactors than workers.
 
 ```echo
 $app->workers(4);
@@ -458,22 +545,25 @@ $app->bodyTimeout(.secs(60));              // default 60 seconds
 $app->idleTimeout(.secs(5));               // default 5 seconds
 $app->maxRequests(1000);                   // default 1000 per connection
 $app->maxConnections(1024);                // default 1024
+$app->backlog(4096);                       // default 4096, at least 1
 $app->maxQueueWait(.secs(1));              // default 1 second
 $app->maxMessage(1024 * 1024);             // websockets, default 1 MiB
 $app->pingInterval(.secs(30));             // websockets, default 30 seconds
 ```
 
-That split is the point. A worker only ever sees a whole request, and gives the connection back the moment its response is written. A browser tab holding a kept connection, or a client sending its headers a byte at a time, costs the reactor a slot and costs no worker anything. So `workers` bounds how many handlers run at once, not how many clients can be connected. The things that do hold a worker are a handler running, a stream writing, and a websocket hook running. An open websocket between messages holds nothing but its slot. A tunnel holds a thread of its own and its connection slot, never a worker.
+That split is the point. A worker only ever sees a whole request, and gives the connection back the moment its response is written. A browser tab holding a kept connection, or a client sending its headers a byte at a time, costs the reactor a slot and costs no worker anything. So `workers` bounds how many handlers run at once, not how many clients can be connected. The things that do hold a worker are a handler running, a stream writing, a websocket hook running, and a handoff callback running.
+
+Writing a response does not hold a worker for a slow client either. A buffered response goes out with a non-blocking send; if the client has not made room within a millisecond, the worker hands the rest to the connection's reactor and goes back to the pool. The reactor writes as the socket has room, and only then reads the next request, so pipelined answers keep their order, and the connection is kept or closed just as the worker would have. A client that takes nothing for 10 seconds is closed, the send timeout a worker's write has. The reactor holds at most 4 MiB of one response (the worker writes anything above that itself first, blocking) and 256 MiB across all of them; past that a worker writes as it always did. On darwin, where a send cannot be told not to wait without switching the socket to non-blocking and back, a response under 64 KiB is written blocking, as before. A file from 64 KiB up is handed over the same way, by its offset, and sent with `sendfile`. An open websocket between messages holds nothing but its slot. A tunnel holds a thread of its own and its connection slot, never a worker. A taken handoff holds nothing of the server's at all.
 
 A `Content-Length` above `maxBody` is 413 without reading the rest.
 
-Each timeout is one deadline for the whole phase, not a per-read allowance. A client that sends one byte every few seconds still runs out at 10 seconds and gets a 408. The header clock starts at the first byte. Before that the connection is idle, and `idleTimeout` closes it without an answer, the same as a kept connection between requests. Deadlines are checked every 100 ms, so one can fire up to that much late. Each send to a slow reader is capped at 10 seconds too.
+Each timeout is one deadline for the whole phase, not a per-read allowance. A client that sends one byte every few seconds still runs out at 10 seconds and gets a 408. The header clock starts at the first byte. Before that the connection is idle, and `idleTimeout` closes it without an answer, the same as a kept connection between requests. A request in progress (its head or body arriving) and a lingering close are checked every 100 ms, so their deadline can fire up to that much late. An idle connection, a websocket's ping and close clocks, and an event stream's heartbeat are checked on a slower tick, a fifth of the shortest of `idleTimeout`, `pingInterval` and `beatInterval`, between 100 ms and one second, so a reactor holding many idle connections does not walk all of them ten times a second; with the defaults an idle connection closes up to a second after its 5 seconds. Each send to a slow reader is capped at 10 seconds too.
 
-Complete requests wait in a queue until a worker is free. A new connection is answered `503 Service Unavailable` with `Retry-After: 1`, straight from the reactor, once the oldest waiting request has waited `maxQueueWait`, or `maxConnections` connections are open. It is the wait that counts, not the length: one read of a busy reactor can queue hundreds of requests that workers take within microseconds, and that is not a server falling behind. A flood costs a refusal instead of a longer and longer line. Every connection is a file descriptor, so keep `maxConnections` under the process's `ulimit -n`. If the process runs out anyway, the server stops accepting for a moment instead of spinning on it.
+Complete requests wait in a queue until a worker is free. A new connection is answered `503 Service Unavailable` with `Retry-After: 1`, straight from the reactor, once the oldest waiting request has waited `maxQueueWait`, or `maxConnections` connections are open. It is the wait that counts, not the length: one read of a busy reactor can queue hundreds of requests that workers take within microseconds, and that is not a server falling behind. A flood costs a refusal instead of a longer and longer line. Every connection is a file descriptor, so keep `maxConnections` under the process's `ulimit -n`. If the process runs out anyway, the server stops accepting for a moment instead of spinning on it. `backlog` is how many connections the kernel may hold on the listen socket before a reactor accepts them; past it the kernel makes a client's connect wait or refuses it, before libhttp sees anything. The kernel caps it at its own limit (`somaxconn`) without saying so.
 
 A connection the server closes after answering gets a lingering close: the server shuts its side, drains what the client is still sending for up to two seconds or 4 MiB, then closes. That is what lets a client mid-upload read its 413 instead of a reset. The worker only shuts the write side. The reactor does the draining as bytes arrive, so a client that reads its answer and never hangs up costs a slot for two seconds, not a worker. The same goes for a websocket after its close. The 503 is the exception. It is a plain close, sent before the connection ever had a slot.
 
-`stop()` is safe from another thread. Every reactor wakes, closes its idle connections, and stops accepting. Requests already on a worker finish, and their connections close after the response. Open tunnels are closed, and their callbacks return. Then `listen` returns the bound port, and `port()` is 0 again. A `stop()` that comes while no `listen` is running, including one still starting up on another thread, is kept: the next `listen` binds and returns at once. A stopped server can `listen` again. `workers(0)` fails with `Error::tooFewWorkers` before bind.
+`stop()` is safe from another thread. Every reactor wakes, closes its idle connections, and stops accepting. Requests already on a worker finish, and their connections close after the response. A buffered response a reactor was finishing for a slow client goes back to a worker to finish, blocking; a file a slow client was still taking is cut short, as a stream is. Open tunnels are closed, and their callbacks return. Connections a handoff took are not the server's and are not waited for. Then `listen` returns the bound port, and `port()` is 0 again. A `stop()` that comes while no `listen` is running, including one still starting up on another thread, is kept: the next `listen` binds and returns at once. A stopped server can `listen` again. `workers(0)` fails with `Error::tooFewWorkers` before bind.
 
 A handler that `die`s ends the process, not just its worker. So does a failed `assert`, a `guard` with no `else`, or an index past the end of an array. Echo has no catch, and a `crash::` hook can report but not recover. There is no half-alive pool to repair. When a request is bad, return an error `Response` instead of stopping, and run a production server under something that restarts it: systemd's `Restart=`, launchd's `KeepAlive`, or your container runtime.
 
@@ -524,7 +614,6 @@ echoc run -m . examples/chat.eco      # a websocket chat room, open / in two tab
 - **HTTP/2.** HTTP/1.1 and websockets. `Upgrade: h2c` is not answered, unless a handler passes it through as a tunnel.
 - **Websocket extensions.** No `permessage-deflate`, and a message arrives whole, never as a stream of fragments.
 - **Transfer codings other than chunked.** A `gzip` upload is 501, and responses are never compressed.
-- **IPv6 and Windows.** IPv4, POSIX. Echo's prebuilts are darwin arm64 and linux x86_64.
 - **A static file server, cookies, multipart.** `Response(file:)` serves one file you named. Mapping a URL onto a directory, safely, is not in here. A JSON body is a string. libjson is how it becomes a value.
-- **Ranges.** No `Range`, no 206. A download that breaks starts over.
+- **A Range header parser.** `Response(file:, offset:, length:)` is the slice, and a 416 when it does not fit. Reading `Range` off the request and picking 206 is the handler's job. A download that breaks starts over unless you do that.
 - **A body cap the server enforces on the response.** Requests have `maxBody`. What you write back is yours.

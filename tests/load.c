@@ -3,6 +3,85 @@
  * tests/load.eco. Test target only.
  */
 
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
+
+#include <limits.h>
+#include <stdint.h>
+#include <string.h>
+
+/* 100ns ticks of a FILETIME */
+static int64_t ticks(const FILETIME *t)
+{
+    return ((int64_t)t->dwHighDateTime << 32) | (int64_t)t->dwLowDateTime;
+}
+
+int64_t http_bench_cpu_us(void)
+{
+    FILETIME created, exited, kernel, user;
+
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        return -1;
+    }
+
+    return (ticks(&kernel) + ticks(&user)) / 10;
+}
+
+int64_t http_bench_rss_kb(void)
+{
+    PROCESS_MEMORY_COUNTERS pmc;
+
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+        return -1;
+    }
+
+    return (int64_t)(pmc.WorkingSetSize / 1024);
+}
+
+/* the same dial as below, with Winsock up first: a test may dial before listening */
+int http_bench_dial(int port, int bytes)
+{
+    struct sockaddr_in addr;
+    WSADATA data;
+    SOCKET s;
+
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+        return -1;
+    }
+
+    s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+        return -1;
+    }
+
+    if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&bytes, sizeof bytes) != 0) {
+        closesocket(s);
+        return -1;
+    }
+
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(s, (struct sockaddr *)&addr, sizeof addr) != 0 || s > (SOCKET)INT_MAX) {
+        closesocket(s);
+        return -1;
+    }
+
+    return (int)s;
+}
+
+#else
+
 #define _DEFAULT_SOURCE
 
 #include <stdint.h>
@@ -102,3 +181,5 @@ int http_bench_dial(int port, int bytes)
 
     return fd;
 }
+
+#endif

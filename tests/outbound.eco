@@ -92,7 +92,7 @@ test listen_interest_arms_twice_and_reports_a_connection {
     int32 $still = http::http_ev_wait($ev, $fds, 4, 1000);
 
     http::http_close($fd);
-    http::http_close($ev);
+    http::http_ev_close($ev);
 
     assert($first == 0 && $again == 0, 'arming the listen socket twice is fine');
     assert($listenReady, 'a waiting connection makes it ready');
@@ -128,7 +128,7 @@ test write_interest_reports_room_once {
 
     http::http_close($fd);
     http::http_close($lfd);
-    http::http_close($ev);
+    http::http_ev_close($ev);
 
     assert($waiting == 1 && $fd >= 0 && $armed == 0, 'accepted and armed for writing');
     assert($writable, 'an empty send buffer has room');

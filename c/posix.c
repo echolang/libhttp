@@ -877,6 +877,18 @@ int http_close(int fd)
     return close(fd);
 }
 
+/* a dup of a file, from http_dup. close takes any fd; Windows tells the kinds apart */
+int http_close_file(int fd)
+{
+    return http_close(fd);
+}
+
+/* an event set, from http_ev_open */
+int http_ev_close(int ev)
+{
+    return http_close(ev);
+}
+
 static long elapsed_ms(const struct timespec *from)
 {
     struct timespec now;

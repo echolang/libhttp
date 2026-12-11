@@ -1,0 +1,8 @@
+wepoll v1.5.8 (https://github.com/piscisaureus/wepoll, tag v1.5.8, dist build), BSD-2-Clause: see wepoll.LICENSE.
+The same copy libtcp vendors. Not compiled on its own: c/win32.c includes wepoll.c with
+epoll_create, epoll_create1, epoll_close, epoll_ctl and epoll_wait renamed to http__epoll_*, so
+it links beside libtcp's copy.
+
+One change, marked "libtcp:" in sock__afd_events_to_epoll_events: AFD_POLL_ABORT (a reset)
+reports IN, OUT, ERR, HUP and RDHUP as Linux does, not HUP alone. wepoll masks the result by
+the registration's events as before, so a read-only registration still sees no OUT.

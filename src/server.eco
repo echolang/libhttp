@@ -50,6 +50,22 @@ internal function closeAll(array<int32>& $fds) : void
 }
 
 /**
+ * Event sets, which are not sockets: on Windows each is a wepoll handle.
+ */
+internal function closeEvents(array<int32>& $evs) : void
+{
+    usize $n = $evs->count();
+    usize $i = 0;
+
+    while ($i < $n) {
+        http_ev_close($evs[$i]);
+        $i = $i + 1;
+    }
+
+    $evs->clear();
+}
+
+/**
  * Reactor count: `$asked`, or one per four workers if zero. At least
  * one, never more than workers.
  */
@@ -475,10 +491,10 @@ public class Server
                 Error $opened = .bind(lastError());
 
                 if ($ev >= 0) {
-                    http_close($ev);
+                    http_ev_close($ev);
                 }
 
-                closeAll($evs);
+                closeEvents($evs);
                 closeAll($rds);
                 closeAll($wrs);
                 http_close($listenFd);
@@ -634,7 +650,7 @@ public class Server
             $this->listenFd = -1;
         }
 
-        closeAll($this->evFds);
+        closeEvents($this->evFds);
         closeAll($this->wakeReads);
 
         thread::locked<array<int32>> $wr = $this->wakeWrites->lock();

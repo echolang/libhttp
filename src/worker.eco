@@ -627,7 +627,7 @@ internal function abandon(const Outbound& $o, Shared $shared) : void
 internal function closeSource(int32 $src) : void
 {
     if ($src >= 0) {
-        http_close($src);
+        http_close_file($src);
     }
 }
 
