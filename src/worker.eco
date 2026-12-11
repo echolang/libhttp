@@ -663,11 +663,19 @@ internal function sendBuffered(Conn& $conn, string $bytes, const Visit& $visit, 
             return .failed;
         }
 
+        // a wait said there was room and the send still took nothing: full
+        // after all. Winsock can say so; stop asking instead of spinning
+        bool $waited = false;
+
         while (true) {
             isize $got = sendNow($fd, $bytes, $at);
 
             if ($got < 0) {
                 return .failed;
+            }
+
+            if ($waited && ($got as usize) == $at) {
+                break;
             }
 
             $at = $got as usize;
@@ -684,6 +692,8 @@ internal function sendBuffered(Conn& $conn, string $bytes, const Visit& $visit, 
             if (http_wait($fd, 2, SEND_GRACE_MS) != 1) {
                 break;
             }
+
+            $waited = true;
         }
 
         $charge = ($n - $at) as int64;
@@ -750,7 +760,12 @@ internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, ui
 
     uint64 $at = $from;
 
+    // as in sendBuffered: room a wait reported that the send did not find
+    // is no room
+    bool $waited = false;
+
     while (true) {
+        uint64 $before = $at;
         FileRun $run = sendFileRun($fd, $f->fd(), $at, $end, $shared);
 
         match ($run) {
@@ -768,7 +783,8 @@ internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, ui
         }
 
         // full. a client reading at speed has room again within the grace
-        if (http_wait($fd, 2, SEND_GRACE_MS) == 1) {
+        if (!($waited && $at == $before) && http_wait($fd, 2, SEND_GRACE_MS) == 1) {
+            $waited = true;
             continue;
         }
 

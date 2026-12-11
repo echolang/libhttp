@@ -94,6 +94,9 @@ _invalid_parameter_handler __cdecl _set_thread_local_invalid_parameter_handler(_
  */
 #define SEND_STEP (1024 * 1024)
 
+/* the send buffer of an accepted connection: see sendbuf */
+#define SEND_BUF (512 * 1024)
+
 /* the last failure of this thread: a WSA or Win32 code, what errno is in posix.c */
 static _Thread_local int g_code;
 static _Thread_local char g_err[128];
@@ -232,6 +235,21 @@ static int iotimeout(SOCKET s)
     }
 
     return setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof ms) == 0 ? 0 : sock_fail();
+}
+
+/*
+ * A fixed send buffer, below SEND_STEP. Left alone, Windows sizes it from
+ * the ideal send backlog and can grow it past a whole response, which then
+ * goes into the kernel at once for a client that reads nothing. Fixed, the
+ * queue takes one send (the one that finds it empty) and no more until the
+ * client reads. It costs the tuning: one connection on a long, fast path
+ * moves at most SEND_BUF per round trip.
+ */
+static int sendbuf(SOCKET s)
+{
+    int size = SEND_BUF;
+
+    return setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&size, sizeof size) == 0 ? 0 : sock_fail();
 }
 
 static int nodelay(SOCKET s)
@@ -559,6 +577,7 @@ int http_accept_one(int listen_fd, char *peer, int peerlen)
 
     (void)iotimeout(s);
     (void)nodelay(s);
+    (void)sendbuf(s);
 
     fd = as_fd(s);
     if (fd < 0) {
