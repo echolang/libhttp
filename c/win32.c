@@ -19,6 +19,9 @@
  *   http_dontwait_sends says no, so a send that must not wait has
  *   FIONBIO on the socket (darwin's path).
  * - no sendfile: http_sendfile reads the file at the offset and sends it.
+ * - a send takes at most SEND_STEP. Winsock buffers the whole of one send
+ *   whenever its queue has room, however big the send is, so a client that
+ *   reads nothing would never fill it and never be handed to the reactor.
  * - close of a socket drops it from every event set first, as close does
  *   for epoll on linux. wepoll would otherwise keep a stale entry for a
  *   handle value the next accept may reuse.
@@ -80,8 +83,12 @@ _invalid_parameter_handler __cdecl _set_thread_local_invalid_parameter_handler(_
 #define DRAIN_CAP (4 * 1024 * 1024)
 #define DRAIN_STEP (256 * 1024)
 
-/* the most one http_sendfile reads and sends */
-#define SENDFILE_STEP (256 * 1024)
+/*
+ * The most one send hands Winsock. Its queue takes a whole send while it is
+ * below the send buffer, so bounding each one bounds what a client that
+ * reads nothing can make the kernel hold, as the send buffer does on POSIX.
+ */
+#define SEND_STEP (64 * 1024)
 
 /* the last failure of this thread: a WSA or Win32 code, what errno is in posix.c */
 static _Thread_local int g_code;
@@ -242,6 +249,12 @@ static int family_of(const char *host)
 static int clamp_len(size_t n)
 {
     return n > (size_t)INT_MAX ? INT_MAX : (int)n;
+}
+
+/* a send's length: at most SEND_STEP, see there */
+static int send_len(size_t n)
+{
+    return n > (size_t)SEND_STEP ? SEND_STEP : (int)n;
 }
 
 /* 1 when a read on s would not wait, 0 when it would, -1 on an error */
@@ -625,7 +638,7 @@ ssize_t http_recv(int fd, void *buf, size_t n)
 /* the darwin send: it waits for room on a blocking socket, under SO_SNDTIMEO */
 ssize_t http_send(int fd, const void *buf, size_t n)
 {
-    int put = send(as_socket(fd), (const char *)buf, clamp_len(n), 0);
+    int put = send(as_socket(fd), (const char *)buf, send_len(n), 0);
 
     if (put < 0) {
         return sock_fail();
@@ -638,7 +651,7 @@ ssize_t http_send(int fd, const void *buf, size_t n)
  * Up to `count` bytes of the file `file` from `offset` onto `sock`. No
  * sendfile here (TransmitFile serves two at a time on a client Windows and
  * does not stop part way on a non-blocking socket), so this reads up to
- * SENDFILE_STEP at the offset and sends it: what the socket took, which
+ * SEND_STEP at the offset and sends it: what the socket took, which
  * may be less than was read (the next call reads from where it stopped),
  * 0 when the file ended first, RECV_AGAIN when the socket took nothing,
  * -1 on an error. A positional read moves the file's own pointer on
@@ -649,7 +662,7 @@ ssize_t http_sendfile(int sock, int file, long long offset, size_t count)
     HANDLE h = os_handle(file);
     OVERLAPPED ov;
     DWORD got = 0;
-    size_t want = count > SENDFILE_STEP ? SENDFILE_STEP : count;
+    size_t want = count > SEND_STEP ? SEND_STEP : count;
     char *buf;
     int put;
 
@@ -754,7 +767,7 @@ ssize_t http_recv_now(int fd, void *buf, size_t n)
 
 ssize_t http_send_now(int fd, const void *buf, size_t n)
 {
-    int put = send(as_socket(fd), (const char *)buf, clamp_len(n), 0);
+    int put = send(as_socket(fd), (const char *)buf, send_len(n), 0);
 
     if (put < 0) {
         sock_fail();

@@ -250,9 +250,11 @@ test trickled_head_still_times_out {
     time::instant $start = time::instant::now();
     usize $i = 0;
 
-    // a byte every 150 ms: each read is quick, the head as a whole is not
+    // a byte every 150 ms: each read is quick, the head as a whole is not.
+    // stop once the answer is there, as a client would: a byte sent after the
+    // server closed draws a reset, and Windows drops what was still unread
     while ($i < $head->size() && $start->elapsed() < time::duration::secs(4)) {
-        if (!$c->send($head->sub($i, 1))) {
+        if (http::http_wait($c->conn->fd(), 1, 0) == 1 || !$c->send($head->sub($i, 1))) {
             break;
         }
 
