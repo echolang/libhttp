@@ -1,0 +1,230 @@
+/**
+ * HTTPS: what is different from plain HTTP, and what must not be.
+ */
+
+use std::thread;
+use std::time;
+
+/**
+ * A secured server that answers `/` with whether it is, and `/big` with
+ * more than a socket holds.
+ */
+internal function secured() : http::Server
+{
+    http::Server $app = http::Server();
+    string $big = patterned(4194304);
+
+    $app->workers(2);
+    $app->secure(http::testServer());
+    $app->get('/', function(http::Request $req) : http::Response {
+        if ($req->secure) {
+            return http::Response(text: 'secure');
+        }
+
+        return http::Response(text: 'plain');
+    });
+    $app->get('/big', function(http::Request $req) : http::Response {
+        return http::Response(text: $big);
+    });
+    return $app;
+}
+
+internal function rawTo(int32 $port) : tcp::Stream
+{
+    tcp::Stream $s = guard tcp::Stream::connect(tcp::Address(loopback: $port as uint16), tcp::Deadline(ms: 5000)) else ($e) {
+        die("connect: {$e}");
+    }
+
+    return $s;
+}
+
+/**
+ * A TLS client of a server that is up.
+ */
+internal function secureTo(int32 $port) : Client
+{
+    return Client(http::Conn(http::testClient(rawTo($port))));
+}
+
+/**
+ * Whether a plain request on `$c` is answered with `$want`.
+ */
+internal function answers(Client $c, const string& $want) : bool
+{
+    return $c->send(PLAIN_GET) && $c->response()->contains($want);
+}
+
+/**
+ * Whether the server closes `$s` within `$ms`, and the time it took.
+ */
+internal function endsWithin(tcp::Stream $s, int64 $ms) : int64
+{
+    time::instant $from = time::instant::now();
+    tcp::Deadline $by = tcp::Deadline(ms: $ms);
+    string $drop = '';
+
+    while (true) {
+        usize? $got = guard $s->read($drop, 4096, $by) else {
+            return $from->elapsed()->as_millis() as int64;
+        }
+
+        if ($got == null) {
+            return -1;
+        }
+    }
+}
+
+test a_request_over_tls_says_so {
+    http::Server $app = secured();
+    thread::handle $srv = serve($app);
+    Client $c = secureTo($app->port());
+
+    // the same connection twice: keep-alive holds under tls
+    assert(answers($c, 'secure'));
+    assert(answers($c, 'secure'));
+    $app->stop();
+    $srv->join();
+}
+
+test requests_in_one_record_are_all_answered {
+    http::Server $app = secured();
+    thread::handle $srv = serve($app);
+    Client $c = secureTo($app->port());
+    string $many = '';
+
+    // more than a read takes at once, so some of it waits decrypted
+    foreach (0 .. 400 as $i) {
+        $many->append(PLAIN_GET);
+    }
+
+    assert($c->send($many));
+
+    foreach (0 .. 400 as $i) {
+        assert($c->response()->contains('secure'));
+    }
+
+    $app->stop();
+    $srv->join();
+}
+
+test a_slow_reader_gets_all_of_it {
+    http::Server $app = secured();
+    thread::handle $srv = serve($app);
+    Client $slow = secureTo($app->port());
+    Client $other = secureTo($app->port());
+
+    assert($slow->send('GET /big HTTP/1.1\r\nHost: x\r\n\r\n'));
+    thread::sleep(300);
+
+    // it holds no worker meanwhile
+    foreach (0 .. 4 as $i) {
+        assert(answers($other, 'secure'));
+    }
+
+    string $got = $slow->response();
+
+    assert($got->contains(patterned(4194304)));
+
+    // and the connection goes on after it
+    assert(answers($slow, 'secure'));
+    $app->stop();
+    $srv->join();
+}
+
+test plain_http_at_the_https_port_is_closed {
+    http::Server $app = secured();
+    thread::handle $srv = serve($app);
+    tcp::Stream $s = rawTo($app->port());
+
+    guard $s->write(PLAIN_GET, tcp::Deadline(ms: 2000));
+    assert(endsWithin($s, 3000) >= 0);
+
+    // and the server is fine
+    Client $c = secureTo($app->port());
+
+    assert(answers($c, 'secure'));
+    $app->stop();
+    $srv->join();
+    assert($app->live() == 0);
+}
+
+test a_stalled_handshake_times_out {
+    http::Server $app = secured();
+
+    $app->headerTimeout(time::duration::millis(300));
+
+    thread::handle $srv = serve($app);
+
+    // one that never speaks, and one that stops halfway into its first record
+    tcp::Stream $mute = rawTo($app->port());
+    tcp::Stream $half = rawTo($app->port());
+
+    guard $half->write("\x16\x03\x01\x02\x00\x01", tcp::Deadline(ms: 2000));
+
+    int64 $took = endsWithin($mute, 3000);
+
+    assert($took >= 200 && $took < 2000);
+    assert(endsWithin($half, 3000) >= 0);
+    assert(liveReaches($app, 0, 2000));
+    $app->stop();
+    $srv->join();
+}
+
+test stop_does_not_wait_for_a_handshake {
+    http::Server $app = secured();
+    thread::handle $srv = serve($app);
+    tcp::Stream $mute = rawTo($app->port());
+
+    guard $mute->write("\x16\x03\x01", tcp::Deadline(ms: 2000));
+    thread::sleep(50);
+
+    time::instant $from = time::instant::now();
+
+    $app->stop();
+    $srv->join();
+    assert($from->elapsed() < time::duration::secs(1));
+    assert(endsWithin($mute, 1000) >= 0);
+}
+
+test a_full_server_closes_a_tls_client {
+    http::Server $app = secured();
+
+    $app->maxConnections(1);
+
+    thread::handle $srv = serve($app);
+    Client $first = secureTo($app->port());
+
+    assert(answers($first, 'secure'));
+
+    tcp::Stream $second = rawTo($app->port());
+
+    assert(endsWithin($second, 2000) >= 0);
+    $app->stop();
+    $srv->join();
+}
+
+test a_new_certificate_needs_no_restart {
+    http::Server $app = http::Server();
+    tls::Server $tls = http::testServer('ec');
+
+    $app->workers(2);
+    $app->secure($tls);
+    $app->get('/', function(http::Request $req) : http::Response {
+        return http::Response(text: 'hello');
+    });
+
+    // not `serve`, which brings a certificate of its own to a tls run
+    thread::handle $srv = listening($app);
+    int32 $port = $app->port();
+    Client $old = secureTo($port);
+
+    assert(answers($old, 'hello'));
+    guard $tls->reload(certificate: std::fs::readfile('tests/certs/rsa.pem')->unwrap(), key: std::fs::readfile('tests/certs/rsa.key')->unwrap());
+
+    Client $fresh = secureTo($port);
+
+    assert(answers($fresh, 'hello'));
+    assert(answers($old, 'hello'));
+    $app->stop();
+    $srv->join();
+}

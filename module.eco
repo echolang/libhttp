@@ -1,20 +1,21 @@
 /*
  * libhttp: an HTTP/1.1 server for Echo.
  *
- * Sockets are C: c/posix.c on macOS and Linux (kqueue or epoll),
- * c/win32.c on Windows (Winsock, wepoll). Parsing, routing, and the
- * worker pool are Echo. No libcurl, no TLS.
+ * Connections come from libtcp, plain or wrapped by something on top of
+ * it. Parsing, routing, the reactors and the worker pool are Echo. The C
+ * is what the job queue sleeps on: c/posix.c on macOS and Linux,
+ * c/win32.c on Windows. No libcurl.
  */
 
 #[module: "libhttp"]
 #[version: "0.3.0"] // x-release-please-version
-#[epm::echoc: ">=0.14.0"]
+#[requires: "echolang/libtcp" { version: "^1.0.0" }]
+#[epm::echoc: ">=0.19.0"]
 #[epm::license: "MIT"]
 #[epm::description: "an http/1.1 server for echolang"]
 
 #[if: os == windows]
 #[cc: sources "c/win32.c"]
-#[link: lib "ws2_32"]
 #[link: lib "synchronization"]
 #[else]
 #[cc: sources "c/posix.c"]
@@ -22,6 +23,7 @@
 #[sources: "src/*.eco"]
 
 #[target: test] {
+    #[requires: "echolang/libtls" { version: "^0.1.0" }]
     #[sources: "tests/*.eco"]
     #[cc: sources "tests/load.c"]
 }

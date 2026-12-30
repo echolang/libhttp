@@ -1,188 +1,380 @@
 /**
- * An owned socket. Closes on drop.
+ * What libhttp holds of a connection: a `tcp::Link`, never a descriptor, so
+ * nothing here knows what carries the bytes.
  *
- * A class so `result<Conn, Error>` can hand one back without a move.
+ * `Client` is a served connection as the reactors and workers pass it on.
+ * `Wire` is the sending side of one that any thread may write to. The free
+ * functions are the reads and sends everything here is made of.
  */
 
 use std::thread;
+use std::time;
 
 namespace http;
 
-internal class Conn
+/**
+ * A served connection, from accept to close. Whoever holds the slot, the
+ * parked entry or the response it is in owns it; the object only makes
+ * sure it is closed, and uncounted, once.
+ */
+#[atomic]
+internal class Client
 {
-    private int32 $fd;
+    /**
+     * What the pollers report it by. Never used twice, so an event that
+     * comes late names a connection that is gone, not the next one.
+     */
+    public const uint64 $id;
 
-    public constructor(int32 $fd)
+    /**
+     * The reactor it came from and goes back to.
+     */
+    public const int32 $home;
+
+    /**
+     * The address, as `Request::peer` has it.
+     */
+    public const string $peer;
+    public tcp::Link $link;
+    private Shared $shared;
+
+    // counted in `Shared::live`
+    private atomic<bool> $counted;
+
+    // registered with its reactor's poller: armed again, not added
+    private atomic<bool> $watched;
+
+    public constructor(uint64 $id, int32 $home, const string& $peer, tcp::Link $link, Shared $shared)
     {
-        $this->fd = $fd;
-    }
-
-    destructor()
-    {
-        if ($this->fd >= 0) {
-            http_close($this->fd);
-            $this->fd = -1;
-        }
-    }
-
-    internal static function dial(const string& $host, int32 $port) : result<Conn, Error>
-    {
-        $name = cstrOf($host);
-        int32 $fd = http_connect($name->cstr(), $port);
-
-        if ($fd < 0) {
-            return .error(.connect(lastError()));
-        }
-
-        return .ok(Conn($fd));
+        $this->id = $id;
+        $this->home = $home;
+        $this->peer = $peer;
+        $this->link = $link;
+        $this->shared = $shared;
+        $this->counted = atomic<bool>(false);
+        $this->watched = atomic<bool>(false);
+        $this->count();
     }
 
     /**
-     * Hands the fd to someone else. This Conn no longer closes it.
+     * Count it toward `maxConnections`.
      */
-    internal function release() : int32
+    public function count() : void
     {
-        int32 $fd = $this->fd;
-
-        $this->fd = -1;
-        return $fd;
-    }
-
-    /**
-     * Linger-close: shut write, drain a moment, close. So the response
-     * survives a client that still had something to say.
-     */
-    internal function finish() : void
-    {
-        if ($this->fd >= 0) {
-            http_finish($this->fd);
-            $this->fd = -1;
+        if (!$this->counted->exchange(true)) {
+            $this->shared->live->add(1);
         }
     }
 
     /**
-     * The fd, still owned by this Conn. -1 once released.
+     * Stop counting it. Once, however often it is asked.
      */
-    internal const function fd() : int32
+    public function uncount() : void
     {
-        return $this->fd;
+        if ($this->counted->exchange(false)) {
+            $this->shared->live->sub(1);
+        }
     }
 
-    internal function recv(ptr<uint8> $buf, usize $n) : isize
+    /**
+     * Close now, nothing owed.
+     */
+    public function close() : void
     {
-        if ($this->fd < 0) {
-            return -1;
+        $this->link->close();
+        $this->uncount();
+    }
+
+    /**
+     * Close without waiting on the client, the write side first, and what
+     * it already sent read off: a close over unread bytes is a reset, which
+     * can cost it the response it has not read yet.
+     */
+    public function closeSent() : void
+    {
+        string $scratch = '';
+
+        shutWrite($this->link);
+        drainNow($this->link, $scratch);
+        $this->close();
+    }
+
+    /**
+     * Linger-close: shut write, drain a moment, close. It waits, so only a
+     * worker with no reactor left to hand it to calls this.
+     */
+    public function finish() : void
+    {
+        status<tcp::Error> $done = $this->link->finish(tcp::Deadline(ms: LINGER_MS));
+
+        $this->close();
+    }
+
+    /**
+     * Have `$poller` report it once, when `$want` may get somewhere. False
+     * when it cannot be watched any more. Bytes already `buffered` are
+     * never reported: the caller asks for those first.
+     */
+    public function arm(tcp::Poller& $poller, tcp::Interest $want) : bool
+    {
+        tcp::Interest $needs = $this->link->needs($want) ?? $want;
+
+        // set before the add: the poller may report it before this returns
+        if ($this->watched->exchange(true)) {
+            return $poller->modify(link: $this->link, $this->id, $needs, .oneshot)->has_value();
         }
 
-        return http_recv($this->fd, $buf, $n);
+        return $poller->add(link: $this->link, $this->id, $needs, .oneshot)->has_value();
     }
 
-    internal function writeAll(const string& $bytes) : bool
+    /**
+     * Take it out of `$poller`: armed, and about to belong to someone else.
+     */
+    public function disarm(tcp::Poller& $poller) : void
     {
-        return $this->fd >= 0 && sendAll($this->fd, $bytes);
-    }
-
-    internal function readAll(usize $cap) : string
-    {
-        string $out = '';
-
-        $out->reserve($cap);
-
-        while ($out->size() < $cap) {
-            if ($out->room() == 0) {
-                $out->reserve($out->size() + 4096);
-            }
-
-            usize $room = $out->room();
-            ptr<uint8> $dst = $out->spare();
-            isize $got = $this->recv($dst, $room);
-
-            if ($got <= 0) {
-                return $out;
-            }
-
-            $out->commit($got as usize);
+        if ($this->watched->exchange(false)) {
+            status<tcp::Error> $gone = $poller->remove(link: $this->link);
         }
-
-        return $out;
     }
-}
-
-internal function cstrOf(const string& $s) : string
-{
-    if ($s->terminated()) {
-        return $s;
-    }
-
-    return $s->clone();
 }
 
 /**
- * Non-blocking sends of `$bytes` from `$from` until they are all out or the
- * socket is full. How far they got, or -1 once a send failed.
+ * When a client that takes nothing is given up on.
  */
-internal function sendNow(int32 $fd, const string& $bytes, usize $from) : isize
+internal function sendDeadline() : tcp::Deadline
+{
+    return tcp::Deadline(after: time::duration::secs(SEND_TIMEOUT_SECS));
+}
+
+/**
+ * Sends of `$bytes` from `$from`, without waiting, until they are all out
+ * or the socket is full. How far they got, or -1 once a send failed.
+ */
+internal function sendNow(tcp::Link& $link, const string& $bytes, usize $from) : isize
 {
     usize $at = $from;
     usize $n = $bytes->size();
-    $p = $bytes->data();
 
     while ($at < $n) {
-        isize $put = http_send_now($fd, $p:$ + $at, $n - $at);
-
-        if ($put == RECV_AGAIN) {
-            break;
-        }
-
-        if ($put <= 0) {
+        usize? $put = guard $link->tryWrite($bytes, $at) else {
             return -1;
         }
 
-        $at = $at + ($put as usize);
+        usize $took = guard $put else {
+            break;
+        }
+
+        $at = $at + $took;
     }
 
     return $at as isize;
 }
 
 /**
- * Blocking sends of `$bytes` from `$from` up to `$to`, or until one fails.
+ * What a layer under the link still holds, out without waiting. A plain
+ * connection never holds any.
  */
-internal function sendRange(int32 $fd, const string& $bytes, usize $from, usize $to) : bool
+internal enum Flushed
 {
-    usize $at = $from;
-    $p = $bytes->data();
+    case out;
+    case full;
+    case failed;
+}
 
-    while ($at < $to) {
-        isize $put = http_send($fd, $p:$ + $at, $to - $at);
-
-        if ($put <= 0) {
-            return false;
-        }
-
-        $at = $at + ($put as usize);
+internal function flushNow(tcp::Link& $link) : Flushed
+{
+    bool $empty = guard $link->tryFlush() else {
+        return .failed;
     }
 
-    return true;
+    if ($empty) {
+        return .out;
+    }
+
+    return .full;
 }
 
 /**
- * Blocking sends until `$bytes` are all out, or one fails.
+ * Waits until `$by` for the client to make room. False when it makes none,
+ * or is gone.
  */
-internal function sendAll(int32 $fd, const string& $bytes) : bool
+internal function roomFor(tcp::Link& $link, tcp::Deadline $by) : bool
 {
-    return sendRange($fd, $bytes, 0, $bytes->size());
+    return !$by->passed() && $link->wait(.write, $by)->or(false);
+}
+
+/**
+ * Waiting sends of `$bytes` from `$from` until at least `$to` of them are
+ * out. How far they got, or -1 when one failed or the client took nothing
+ * for the send timeout. The clock starts over with every byte taken: a slow
+ * client that keeps taking them gets them all.
+ */
+internal function sendRange(tcp::Link& $link, const string& $bytes, usize $from, usize $to) : isize
+{
+    usize $at = $from;
+    tcp::Deadline $by = tcp::Deadline::never();
+
+    // a wait said there was room and the send still took nothing. Winsock can
+    // say so: the clock goes on, and a pause keeps this from spinning
+    bool $stuck = false;
+
+    while ($at < $to) {
+        usize? $put = guard $link->tryWrite($bytes, $at) else {
+            return -1;
+        }
+
+        usize $took = guard $put else {
+            if ($stuck) {
+                thread::sleep(1);
+            } else {
+                $by = sendDeadline();
+            }
+
+            if (!roomFor($link, $by)) {
+                return -1;
+            }
+
+            $stuck = true;
+            continue;
+        }
+
+        $at = $at + $took;
+        $stuck = false;
+    }
+
+    return $at as isize;
+}
+
+/**
+ * Waits until nothing written is still held back under the link.
+ */
+internal function flushAll(tcp::Link& $link) : bool
+{
+    tcp::Deadline $by = sendDeadline();
+    bool $stuck = false;
+
+    while (true) {
+        match (flushNow($link)) {
+            Flushed::out => {
+                return true;
+            },
+            Flushed::failed => {
+                return false;
+            },
+            Flushed::full => {
+            },
+        }
+
+        if ($stuck) {
+            thread::sleep(1);
+        }
+
+        time::instant $from = time::instant::now();
+
+        if (!roomFor($link, $by)) {
+            return false;
+        }
+
+        // a flush does not say how much went. a wait that took time does: the
+        // socket was full, and the client made the room it reports
+        $stuck = $from->elapsed() < time::duration::millis(1);
+
+        if (!$stuck) {
+            $by = sendDeadline();
+        }
+    }
+}
+
+/**
+ * Waiting sends until `$bytes` from `$from` on are all out, or one fails.
+ */
+internal function sendAll(tcp::Link& $link, const string& $bytes, usize $from = 0) : bool
+{
+    return sendRange($link, $bytes, $from, $bytes->size()) >= 0 && flushAll($link);
+}
+
+/**
+ * Shut the write side. False when the client is gone already.
+ */
+internal function shutWrite(tcp::Link& $link) : bool
+{
+    return $link->shutdown(.write)->has_value();
+}
+
+/**
+ * How a read that does not wait went.
+ */
+internal enum Got
+{
+    case bytes;
+
+    // nothing there yet
+    case none;
+
+    // the client closed, or the connection broke
+    case end;
+}
+
+/**
+ * One read onto `$buf`, grown first if nearly full.
+ */
+internal function recvInto(tcp::Link& $link, string& $buf) : Got
+{
+    if ($buf->room() < READ_MIN) {
+        $buf->reserve($buf->size() + READ_CHUNK);
+    }
+
+    usize? $got = guard $link->tryRead($buf, $buf->room()) else {
+        return .end;
+    }
+
+    if ($got == null) {
+        return .none;
+    }
+
+    return .bytes;
+}
+
+/**
+ * Reads and drops what has arrived, without waiting, through `$scratch`.
+ * The count dropped while the client is still there, or -1 once it has hung
+ * up or the connection broke. Stops after DRAIN_STEP so one sender cannot
+ * hold the reactor.
+ */
+internal function drainNow(tcp::Link& $link, string& $scratch) : int64
+{
+    int64 $drained = 0;
+
+    while ($drained < DRAIN_STEP) {
+        $scratch->clear();
+
+        usize? $got = guard $link->tryRead($scratch, READ_CHUNK) else {
+            return -1;
+        }
+
+        usize $n = guard $got else {
+            return $drained;
+        }
+
+        $drained = $drained + ($n as int64);
+    }
+
+    return $drained;
 }
 
 /**
  * The sending side of a connection any thread may write to: an open
- * websocket, an event stream. The fd is locked, so writes from two threads
- * never interleave, and only the connection's owner takes it, so a
- * broadcast never writes a recycled descriptor.
+ * websocket, an event stream. Writes are locked, so two threads' never
+ * interleave, and only the connection's owner takes it, after which every
+ * write answers false.
  */
 #[atomic]
 internal class Wire
 {
-    private thread::mutex<int32> $fd;
+    private tcp::Link $link;
+
+    // held for a whole write. false once taken
+    private thread::mutex<bool> $open;
 
     // the protocol's last word went out. nothing but control may follow it
     private atomic<bool> $closing;
@@ -193,9 +385,10 @@ internal class Wire
     // taken: the connection is closed or about to be
     private atomic<bool> $ended;
 
-    public constructor(int32 $fd)
+    public constructor(tcp::Link $link)
     {
-        $this->fd = thread::mutex<int32>($fd);
+        $this->link = $link;
+        $this->open = thread::mutex<bool>(true);
         $this->closing = atomic<bool>(false);
         $this->broken = atomic<bool>(false);
         $this->ended = atomic<bool>(false);
@@ -238,13 +431,13 @@ internal class Wire
      */
     public function write(const string& $bytes) : bool
     {
-        thread::locked<int32> $held = $this->fd->lock();
+        thread::locked<bool> $held = $this->open->lock();
 
-        if ($held->value < 0) {
+        if (!$held->value) {
             return false;
         }
 
-        if (!sendAll($held->value, $bytes)) {
+        if (!sendAll($this->link, $bytes)) {
             $this->broken->store(true);
             return false;
         }
@@ -253,32 +446,14 @@ internal class Wire
     }
 
     /**
-     * Closes the connection with a lingering close. Only the connection's
-     * owner calls this, once; every send after it answers false.
+     * Ends sending, so the caller may close. Only the connection's owner
+     * calls this; every send after it answers false.
      */
-    public function release() : void
+    public function take() : void
     {
-        // the lingering close can wait seconds: it happens outside the lock,
-        // so a broadcast never waits on it
-        int32 $fd = $this->take();
+        thread::locked<bool> $held = $this->open->lock();
 
-        if ($fd >= 0) {
-            http_finish($fd);
-        }
-    }
-
-    /**
-     * Takes the descriptor for the caller to close. Only the connection's
-     * owner calls this, once; every send after it answers false. -1 when
-     * it was already taken.
-     */
-    public function take() : int32
-    {
-        thread::locked<int32> $held = $this->fd->lock();
-        int32 $fd = $held->value;
-
-        $held->value = -1;
+        $held->value = false;
         $this->ended->store(true);
-        return $fd;
     }
 }

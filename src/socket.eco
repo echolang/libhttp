@@ -5,8 +5,8 @@
  * A whole message runs `onMessage` on a worker, then the socket goes
  * back. One socket is in-order; different sockets run in parallel.
  *
- * A `Socket` is safe from any thread. The fd is locked, and only the
- * owner closes it, so a broadcast never writes a recycled descriptor.
+ * A `Socket` is safe from any thread: whole frames go out one at a time,
+ * and only the owner closes the connection.
  * `onClose` runs once for every socket whose `onOpen` ran.
  */
 
@@ -127,12 +127,12 @@ public class Socket
     private Wire $wire;
     private Shared $shared;
 
-    internal constructor(int32 $fd, const Request& $request, const string& $protocol, Shared $shared)
+    internal constructor(tcp::Link $link, const Request& $request, const string& $protocol, Shared $shared)
     {
         $this->request = $request;
         $this->protocol = $protocol;
         $this->serial = $shared->sockets->add(1) + 1;
-        $this->wire = Wire($fd);
+        $this->wire = Wire($link);
         $this->shared = $shared;
     }
 
@@ -238,14 +238,9 @@ public class Socket
         return $this->wire->deliver($bytes);
     }
 
-    internal function release() : void
+    internal function take() : void
     {
-        $this->wire->release();
-    }
-
-    internal function take() : int32
-    {
-        return $this->wire->take();
+        $this->wire->take();
     }
 }
 
@@ -355,15 +350,11 @@ public class Group
 }
 
 /**
- * An open websocket as the reactor and workers pass it between them. `$fd`
- * is the number the reactor keys it by; the Socket owns the descriptor.
+ * An open websocket as the reactor and workers pass it between them.
  */
 internal struct WsConn
 {
-    public int32 $fd;
-
-    // which reactor holds it between messages
-    public int32 $home;
+    public Client $client;
     public Socket $socket;
     public Channel $channel;
     public Reader $reader;

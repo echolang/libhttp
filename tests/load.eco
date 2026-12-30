@@ -41,18 +41,89 @@ internal class LoadTally
 }
 
 /**
+ * A blocking client straight on C, so what a scenario measures is the
+ * server and not the test's own connection. With `--define tls` it is a
+ * TLS one, whose half of the work is then in every number.
+ */
+internal class LoadClient
+{
+    private int32 $fd;
+    private http::Conn? $over;
+
+    public constructor(int32 $port, int32 $window = 0)
+    {
+        int32 $fd = http_bench_dial($port, $window);
+        http::Conn? $over = null;
+
+        if ($fd < 0) {
+            die('did not dial');
+        }
+
+        if (http::OVER_TLS) {
+            $over = connOn($fd);
+            $fd = -1;
+        }
+
+        $this->fd = $fd;
+        $this->over = $over;
+    }
+
+    destructor()
+    {
+        if ($this->fd >= 0) {
+            http_bench_close($this->fd);
+        }
+    }
+
+    public function writeAll(const string& $bytes) : bool
+    {
+        if ($this->over != null) {
+            http::Conn $c = guard $this->over;
+
+            return $c->writeAll($bytes);
+        }
+
+        return http_bench_send($this->fd, $bytes->data(), $bytes->size() as int64) == ($bytes->size() as int64);
+    }
+
+    /**
+     * One recv onto `$into`, which has room. How many, 0 or less at the end.
+     */
+    public function read(string& $into) : int64
+    {
+        if ($this->over != null) {
+            http::Conn $c = guard $this->over;
+
+            return $c->read($into, $into->room()) as int64;
+        }
+
+        int64 $got = http_bench_recv($this->fd, $into->spare(), $into->room() as int64);
+
+        if ($got > 0) {
+            $into->commit($got as usize);
+        }
+
+        return $got;
+    }
+}
+
+/**
  * Read one response off `$c` and throw the body away. Body bytes, or -1.
  * Only for a server that frames with Content-Length and a client that
  * never pipelines.
  */
-internal function drainResponse(http::Conn& $c, string& $buf, string& $scratch) : int64
+internal function drainResponse(LoadClient& $c, string& $buf, string& $scratch) : int64
 {
     $buf->clear();
 
     usize $end = 0;
 
     while (true) {
-        if (!fill($c, $buf)) {
+        if ($buf->room() < 4096) {
+            $buf->reserve($buf->size() + 16384);
+        }
+
+        if ($c->read($buf) <= 0) {
             return -1;
         }
 
@@ -74,14 +145,15 @@ internal function drainResponse(http::Conn& $c, string& $buf, string& $scratch) 
     int64 $have = ($buf->size() - $end - 4) as int64;
 
     while ($have < $len) {
-        ptr<uint8> $dst = $scratch->spare();
-        isize $got = $c->recv($dst, LOAD_SCRATCH);
+        $scratch->clear();
+
+        int64 $got = $c->read($scratch);
 
         if ($got <= 0) {
             return -1;
         }
 
-        $have = $have + ($got as int64);
+        $have = $have + $got;
     }
 
     return $len;
@@ -92,7 +164,7 @@ internal function drainResponse(http::Conn& $c, string& $buf, string& $scratch) 
  */
 internal function hammer(int32 $port, string $req, LoadTally $t) : void
 {
-    http::Conn $c = dialOrDie($port);
+    LoadClient $c = LoadClient($port);
     string $buf = '';
     string $scratch = '';
 
@@ -147,12 +219,17 @@ internal struct Rate
 {
     public float64 $rps;
     public float64 $mibps;
+
+    // CPU of the whole process, clients included, per response. steadier
+    // than the rate on a machine with other work
+    public float64 $cpuUs;
 }
 
 internal function window(LoadTally $t, int32 $ms) : Rate
 {
     int64 $done0 = $t->done->load();
     int64 $bytes0 = $t->bytes->load();
+    int64 $cpu0 = http_bench_cpu_us();
     time::instant $from = time::instant::now();
 
     thread::sleep($ms);
@@ -161,7 +238,7 @@ internal function window(LoadTally $t, int32 $ms) : Rate
     int64 $done = $t->done->load() - $done0;
     int64 $bytes = $t->bytes->load() - $bytes0;
 
-    return Rate(($done as float64) / $secs, ($bytes as float64) / $secs / 1048576.0);
+    return Rate(($done as float64) / $secs, ($bytes as float64) / $secs / 1048576.0, ((http_bench_cpu_us() - $cpu0) as float64) / ($done as float64));
 }
 
 /**
@@ -207,7 +284,7 @@ test load_small_keepalive {
     Rate $r = measure(smallServer(4, 2), PLAIN_GET, $t);
     int64 $failed = $t->failed->load();
 
-    echo "load (a) small keep-alive: {$r->rps:.0f} rps, 4 clients, 4 workers, 2 reactors, {$failed} failed";
+    echo "load (a) small keep-alive: {$r->rps:.0f} rps, 4 clients, 4 workers, 2 reactors, {$r->cpuUs:.2f} us cpu each, {$failed} failed";
     assert($t->failed->load() == 0, 'no client failed');
 }
 
@@ -230,7 +307,7 @@ test load_file_1mib {
 
     int64 $failed = $t->failed->load();
 
-    echo "load (b) 1 MiB file: {$r->mibps:.0f} MiB/s ({$r->rps:.0f} rps), 4 clients, {$failed} failed";
+    echo "load (b) 1 MiB file: {$r->mibps:.0f} MiB/s ({$r->rps:.0f} rps), 4 clients, {$r->cpuUs:.2f} us cpu each, {$failed} failed";
     assert($failed == 0, 'no client failed');
 }
 
@@ -251,9 +328,65 @@ test load_big_buffered {
 
     int64 $failed = $t->failed->load();
 
-    echo "load (e) 1 MiB buffered: {$r->mibps:.0f} MiB/s ({$r->rps:.0f} rps), 4 clients, {$failed} failed";
+    echo "load (e) 1 MiB buffered: {$r->mibps:.0f} MiB/s ({$r->rps:.0f} rps), 4 clients, {$r->cpuUs:.2f} us cpu each, {$failed} failed";
     assert($failed == 0, 'no client failed');
 }
+
+/**
+ * (f) One request per connection, each with a handshake of its own under
+ * TLS, for a certificate of each kind.
+ */
+#[if: tls]
+#[group: "load"]
+test load_handshakes {
+    foreach (['ec', 'rsa'] as const &$kind) {
+        http::Server $app = smallServer(4, 2);
+
+        $app->secure(http::testServer($kind));
+
+        thread::handle $srv = listening($app);
+        int32 $port = $app->port();
+        time::instant $from = time::instant::now();
+        int64 $cpu = http_bench_cpu_us();
+        array<thread::task<int64>> $clients = [];
+
+        foreach (0 .. 4 as $i) {
+            thread::task<int64> $one = guard thread::spawn(function() : int64 {
+                int64 $done = 0;
+
+                while ($from->elapsed() < time::duration::secs(3)) {
+                    LoadClient $c = LoadClient($port);
+                    string $buf = '';
+                    string $scratch = '';
+
+                    if ($c->writeAll(PLAIN_GET) && drainResponse($c, $buf, $scratch) >= 0) {
+                        $done = $done + 1;
+                    }
+                }
+
+                return $done;
+            });
+
+            $clients[] = mv $one;
+        }
+
+        int64 $all = 0;
+
+        while (!$clients->empty()) {
+            thread::task<int64> $c = $clients->pop();
+
+            $all = $all + $c->wait();
+        }
+
+        float64 $rate = ($all as float64) / 3.0;
+        float64 $each = ((http_bench_cpu_us() - $cpu) as float64) / ($all as float64);
+
+        $app->stop();
+        $srv->join();
+        echo "load (f) handshakes, {$kind}: {$rate:.0f} a second, 4 clients, 4 workers, {$each:.0f} us cpu each for both ends";
+    }
+}
+#[end]
 
 /**
  * (c) 10k idle keep-alive connections: how long they take to open, and
@@ -270,7 +403,7 @@ test load_idle_10k {
     thread::handle $srv = serve($app);
     int32 $port = $app->port();
     int64 $rss0 = http_bench_rss_kb();
-    array<http::Conn> $held = arr::room<http::Conn>($conns as usize);
+    array<LoadClient> $held = arr::room<LoadClient>($conns as usize);
     string $buf = '';
     string $scratch = '';
     int32 $ok = 0;
@@ -281,7 +414,7 @@ test load_idle_10k {
     time::instant $opening = time::instant::now();
 
     while ($i < $conns) {
-        http::Conn $c = dialOrDie($port);
+        LoadClient $c = LoadClient($port);
 
         if ($c->writeAll(PLAIN_GET) && drainResponse($c, $buf, $scratch) >= 0) {
             $ok = $ok + 1;
@@ -341,13 +474,7 @@ test load_slow_reader {
 
     LoadTally $slow = LoadTally();
     thread::handle $reader = guard thread::spawn(function() : void {
-        int32 $fd = http_bench_dial($port, 16384);
-
-        if ($fd < 0) {
-            return;
-        }
-
-        http::Conn $c = http::Conn($fd);
+        LoadClient $c = LoadClient($port, 16384);
         string $chunk = '';
 
         $chunk->reserve(1024);
@@ -357,14 +484,15 @@ test load_slow_reader {
         }
 
         while (!$slow->stop->load()) {
-            ptr<uint8> $dst = $chunk->spare();
-            isize $got = $c->recv($dst, 1024);
+            $chunk->clear();
+
+            int64 $got = $c->read($chunk);
 
             if ($got <= 0) {
                 return;
             }
 
-            $slow->bytes->add($got as int64);
+            $slow->bytes->add($got);
             thread::sleep(50);
         }
     }) else ($e) {

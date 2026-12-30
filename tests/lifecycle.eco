@@ -105,8 +105,7 @@ test max_connections_refuses_then_recovers {
     $app->stop();
     $srv->join();
 
-    assert($third->starts('HTTP/1.1 503 '), 'past the cap is 503');
-    assert($third->contains('Retry-After: 1\r\n'), 'with a hint to retry');
+    assert(http::turnedAway($third), 'past the cap is 503, with a hint to retry');
     assert($after->starts('HTTP/1.1 200 '), 'served again once the others left');
 }
 
@@ -254,7 +253,7 @@ test trickled_head_still_times_out {
     // stop once the answer is there, as a client would: a byte sent after the
     // server closed draws a reset, and Windows drops what was still unread
     while ($i < $head->size() && $start->elapsed() < time::duration::secs(4)) {
-        if (http::http_wait($c->conn->fd(), 1, 0) == 1 || !$c->send($head->sub($i, 1))) {
+        if ($c->conn->readable() || !$c->send($head->sub($i, 1))) {
             break;
         }
 
@@ -360,6 +359,8 @@ internal class Done
 
 internal function listenInBackground(http::Server $app, Done $done, int32 $at = 0) : thread::handle
 {
+    http::secured($app);
+
     thread::handle $t = guard thread::spawn(function() : void {
         result<int32, http::Error> $r = $app->listen('127.0.0.1', $at);
         int32 $port = guard $r else ($e) {
@@ -397,7 +398,7 @@ test stop_before_listen_is_not_lost {
     http::Server $app = plainServer();
     Done $done = Done();
 
-    // asked to stop before listen has a pipe to be woken through
+    // asked to stop before listen has a poller to be woken through
     $app->stop();
 
     thread::handle $t = listenInBackground($app, $done);

@@ -1,0 +1,41 @@
+{
+  "lockVersion": 3,
+  "packages": [
+    {
+      "name": "echolang/libtcp",
+      "version": "1.0.0",
+      "source": {
+        "kind": "repository",
+        "name": "pack",
+        "url": "https://pack.echoc.dev"
+      },
+      "rev": "d900042f969bc183c62fe5463acc7f8469fa4cd7",
+      "sha256": "8f4abe25c93ebda3799a983b82e60259b8190b5a628de1002a7f3957606b7158",
+      "dist": {
+        "url": "https://pack.echoc.dev/dl/echolang/libtcp/1.0.0",
+        "sha256": "2701323c1cce50a8e3563caa458723925e425e33eb43fd275dbe23515d936b18",
+        "path": ""
+      },
+      "requires": []
+    },
+    {
+      "name": "echolang/libtls",
+      "version": "0.1.0",
+      "source": {
+        "kind": "repository",
+        "name": "pack",
+        "url": "https://pack.echoc.dev"
+      },
+      "rev": "4236f46adf0a5b7e37a26b746157c0e4c3b75949",
+      "sha256": "0a963d01d5ce07fb62bd006c626a67ae2377e148026077f81671b5a231e7f2b3",
+      "dist": {
+        "url": "https://pack.echoc.dev/dl/echolang/libtls/0.1.0",
+        "sha256": "49360dda68ea8f7420435fa8efc749ead1f0e0969dc6f7f4a8e55eb8e7d6a00b",
+        "path": ""
+      },
+      "requires": [
+        "echolang/libtcp"
+      ]
+    }
+  ]
+}

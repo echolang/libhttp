@@ -1,0 +1,85 @@
+/**
+ * `epm install`, then `echoc run -- fullchain.pem privkey.pem`, in this directory. Without
+ * arguments it uses the certificate of the tests, which no browser trusts:
+ *
+ *     curl --cacert ../../tests/certs/ca.pem https://localhost:8443/
+ */
+
+use http::{Server, Request, Response, Channel, Message, Socket};
+use std::thread;
+
+array<string> $args = [];
+
+foreach (std::env::args() as $arg) {
+    $args[] = str::from($arg);
+}
+
+string $certificate = '../../tests/certs/ec.pem';
+string $key = '../../tests/certs/ec.key';
+
+if ($args->count() > 2) {
+    $certificate = $args[1];
+    $key = $args[2];
+}
+
+$tls = guard tls::Server::load(certificate: $certificate, key: $key) else ($e) {
+    die("{$e}");
+}
+
+Server $app = Server();
+Channel $echo = Channel();
+
+$echo->onMessage(function(Socket $ws, Message $m) : void {
+    match ($m) {
+        Message::text($t) => {
+            $ws->send(text: $t);
+        },
+        else => {
+        },
+    }
+});
+
+$app->secure($tls);
+$app->ws('/echo', $echo);
+$app->get('/', function(Request $req) : Response {
+    return Response(html: '<!doctype html>
+<title>https</title>
+<pre id="log"></pre>
+<script>
+const ws = new WebSocket(`wss://${location.host}/echo`);
+ws.onopen = () => ws.send("hello over wss");
+ws.onmessage = (e) => document.getElementById("log").textContent = e.data;
+</script>');
+});
+
+// everything on the plain port is told where to go
+Server $plain = Server();
+
+$plain->workers(1);
+$plain->wrap(function(Request $req, http::Next $next) : Response {
+    string $path = '/';
+
+    if ($req->target->starts('/')) {
+        $path = $req->target;
+    }
+
+    Response $moved = Response(308, '');
+
+    $moved->header('Location', "https://localhost:8443{$path}");
+    return $moved;
+});
+
+thread::handle $other = guard thread::spawn(function() : void {
+    int32 $done = guard $plain->listen('127.0.0.1', 8080) else ($e) {
+        die("listen failed: {$e}");
+    }
+});
+
+echo 'open https://localhost:8443';
+
+int32 $port = guard $app->listen('127.0.0.1', 8443) else ($e) {
+    die("listen failed: {$e}");
+}
+
+$plain->stop();
+$other->join();

@@ -24,9 +24,19 @@ internal function waitPort(http::Server $app) : int32
 }
 
 /**
- * Runs `listen` on its own thread and answers once the port is bound.
+ * Runs `listen` on its own thread and answers once the port is bound. Over
+ * TLS when this run is.
  */
 internal function serve(http::Server $app, string $host = '127.0.0.1') : thread::handle
+{
+    http::secured($app);
+    return listening($app, $host);
+}
+
+/**
+ * `serve` for a server that brings a certificate of its own.
+ */
+internal function listening(http::Server $app, string $host = '127.0.0.1') : thread::handle
 {
     thread::handle $srv = guard thread::spawn(function() : void {
         result<int32, http::Error> $r = $app->listen($host, 0);
@@ -45,24 +55,11 @@ internal function serve(http::Server $app, string $host = '127.0.0.1') : thread:
 }
 
 /**
- * One recv appended to `$buf`. False at end of file or on an error.
+ * One read appended to `$buf`. False at end of file or on an error.
  */
 internal function fill(http::Conn& $c, string& $buf) : bool
 {
-    if ($buf->room() < 4096) {
-        $buf->reserve($buf->size() + 16384);
-    }
-
-    usize $room = $buf->room();
-    ptr<uint8> $dst = $buf->spare();
-    isize $got = $c->recv($dst, $room);
-
-    if ($got <= 0) {
-        return false;
-    }
-
-    $buf->commit($got as usize);
-    return true;
+    return $c->read($buf, 16384) > 0;
 }
 
 /**
@@ -150,6 +147,12 @@ internal class Client
         $this->pending = '';
     }
 
+    public constructor(http::Conn $conn)
+    {
+        $this->conn = $conn;
+        $this->pending = '';
+    }
+
     public function send(const string& $bytes) : bool
     {
         return $this->conn->writeAll($bytes);
@@ -167,7 +170,7 @@ internal class Client
 
     /**
      * Whether the server has closed its side: the next read is end of file.
-     * Waits for it, up to the socket's own 10 second receive timeout.
+     * Waits for it, up to the 10 seconds `Conn::read` does.
      */
     public function closed() : bool
     {
@@ -187,6 +190,11 @@ internal function exchange(int32 $port, const string& $req) : string
     Client $c = Client($port);
     bool $sent = $c->send($req);
 
+    // a full server ends a tls client before it can say anything
+    if (!$sent && http::OVER_TLS) {
+        return '';
+    }
+
     assert($sent, 'sent the request');
     return $c->response();
 }
@@ -202,23 +210,14 @@ internal function dialOrDie(int32 $port, string $host = '127.0.0.1') : http::Con
 }
 
 /**
- * One recv's worth of bytes, for reading an interim response the server
+ * One read's worth of bytes, for reading an interim response the server
  * sends before the connection ends.
  */
 internal function readSome(http::Conn& $c) : string
 {
     string $out = '';
 
-    $out->reserve(256);
-
-    usize $room = $out->room();
-    ptr<uint8> $dst = $out->spare();
-    isize $got = $c->recv($dst, $room);
-
-    if ($got > 0) {
-        $out->commit($got as usize);
-    }
-
+    $c->read($out, 256);
     return $out;
 }
 
@@ -262,6 +261,28 @@ test ipv6_loopback_is_served_and_names_its_peer_in_brackets {
     assert($sent, 'sent the request');
     assert($got->starts('HTTP/1.1 200 OK'), 'status');
     assert($got->contains('[::1]:'), 'the peer is bracketed');
+}
+
+#[group: "net"]
+test every_ipv6_address_takes_ipv4_clients_too {
+    http::Server $app = http::Server();
+
+    $app->workers(1);
+    $app->get('/', (http::Request $req) => http::Response(text: 'both'));
+
+    thread::handle $srv = serve($app, '::');
+    Client $six = Client($app->port(), '::1');
+    Client $four = Client($app->port());
+    bool $sentSix = $six->send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    bool $sentFour = $four->send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    string $viaSix = $six->response();
+    string $viaFour = $four->response();
+
+    $app->stop();
+    $srv->join();
+
+    assert($sentSix && $viaSix->ends('both'), 'over IPv6');
+    assert($sentFour && $viaFour->ends('both'), 'and over IPv4');
 }
 
 #[group: "net"]
@@ -514,8 +535,7 @@ test full_queue_gets_503 {
     $app->stop();
     $srv->join();
 
-    assert($got->starts('HTTP/1.1 503 Service Unavailable'), 'refused');
-    assert($got->contains('Retry-After: 1'), 'retry hint');
+    assert(http::turnedAway($got), 'refused, with a hint to retry');
 }
 
 #[group: "net"]

@@ -16,21 +16,21 @@ internal const string HANDOFF_ASK = "GET /hand HTTP/1.1\r\nHost: x\r\nConnection
 internal class Handed
 {
     public thread::mutex<array<http::Handoff>> $got;
-    public thread::mutex<array<int32>> $fds;
+    public thread::mutex<array<tcp::Link>> $links;
     public atomic<int32> $ran;
 
-    // whether a take after the first one answered -1
+    // whether a take after the first one answered null
     public atomic<int32> $again;
 
     public constructor()
     {
         $this->got = thread::mutex<array<http::Handoff>>(array<http::Handoff>());
-        $this->fds = thread::mutex<array<int32>>(array<int32>());
+        $this->links = thread::mutex<array<tcp::Link>>(array<tcp::Link>());
         $this->ran = atomic<int32>(0);
         $this->again = atomic<int32>(0);
     }
 
-    public function put(http::Handoff $h, int32 $fd) : void
+    public function put(http::Handoff $h, tcp::Link $link) : void
     {
         {
             thread::locked<array<http::Handoff>> $held = $this->got->lock();
@@ -39,9 +39,9 @@ internal class Handed
         }
 
         {
-            thread::locked<array<int32>> $held = $this->fds->lock();
+            thread::locked<array<tcp::Link>> $held = $this->links->lock();
 
-            $held->value[] = $fd;
+            $held->value[] = $link;
         }
 
         $this->ran->add(1);
@@ -54,9 +54,9 @@ internal class Handed
         return $held->value[$at];
     }
 
-    public function fd(usize $at) : int32
+    public function link(usize $at) : tcp::Link
     {
-        thread::locked<array<int32>> $held = $this->fds->lock();
+        thread::locked<array<tcp::Link>> $held = $this->links->lock();
 
         return $held->value[$at];
     }
@@ -80,13 +80,15 @@ internal function handoffServer(Handed $seen) : http::Server
     });
     $app->get('/hand', function(http::Request $req) : http::Response {
         return http::Response(handoff: function(http::Handoff $h) : void {
-            int32 $fd = $h->take();
+            tcp::Link $link = guard $h->take() else {
+                return;
+            }
 
-            if ($h->take() == -1) {
+            if ($h->take() == null) {
                 $seen->again->add(1);
             }
 
-            $seen->put($h, $fd);
+            $seen->put($h, $link);
         });
     });
     $app->get('/leave', function(http::Request $req) : http::Response {
@@ -123,7 +125,7 @@ internal function liveReaches(http::Server $app, int32 $n, int32 $ms) : bool
 /**
  * A 200 with `$body`, framed by the handoff's own head.
  */
-internal function answerOn(int32 $fd, http::Handoff $h, const string& $body) : bool
+internal function answerOn(tcp::Link $link, http::Handoff $h, const string& $body) : bool
 {
     http::Headers $headers = http::Headers();
 
@@ -132,26 +134,26 @@ internal function answerOn(int32 $fd, http::Handoff $h, const string& $body) : b
     string $out = $h->head(200, $headers, $body->size() as int64);
 
     $out->append($body);
-    return http::sendAll($fd, $out);
+    return http::sendAll($link, $out);
 }
 
 /**
- * Read off a taken fd until `$n` bytes are in, or it ends.
+ * Read off a taken link until `$n` bytes are in, or it ends.
  */
-internal function readFd(int32 $fd, usize $n) : string
+internal function readLink(tcp::Link $link, usize $n) : string
 {
     string $out = '';
 
     $out->reserve($n + 64);
 
     while ($out->size() < $n) {
-        isize $got = http::http_recv($fd, $out->spare(), $out->room());
-
-        if ($got <= 0) {
+        usize? $got = guard $link->read($out, $out->room(), tcp::Deadline(ms: 10000)) else {
             return $out;
         }
 
-        $out->commit($got as usize);
+        if ($got == null) {
+            return $out;
+        }
     }
 
     return $out;
@@ -171,14 +173,14 @@ test handoff_takes_the_connection_without_a_thread {
     bool $sent = $c->send($ask);
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
+    tcp::Link $link = $seen->link(0);
     int32 $countedWhileTaken = $app->live();
-    bool $switched = http::sendAll($fd, TUNNEL_HEAD);
+    bool $switched = http::sendAll($link, TUNNEL_HEAD);
     string $head = readN($c->conn, $c->pending, TUNNEL_HEAD->size());
     bool $more = $c->send('ping');
-    string $heard = readFd($fd, 4);
+    string $heard = readLink($link, 4);
 
-    http::http_close($fd);
+    $link->close();
 
     bool $closed = $c->closed();
 
@@ -186,7 +188,7 @@ test handoff_takes_the_connection_without_a_thread {
     $srv->join();
 
     assert($sent && $handed, 'the callback ran');
-    assert($fd >= 0 && $seen->again->load() == 1, 'take hands the fd out once');
+    assert($seen->again->load() == 1, 'take hands the connection out once');
     assert($h->taken(), 'and says so');
     assert($h->early == 'early', 'bytes behind the head are the taker\'s');
     assert($h->method == 'GET' && $h->version == 'HTTP/1.1', 'the request line');
@@ -195,7 +197,7 @@ test handoff_takes_the_connection_without_a_thread {
     assert(($h->headers->get('X-Layer') ?? '') == 'on', 'a middleware\'s header reaches the taker');
     assert($countedWhileTaken == 0, 'a taken connection is not counted');
     assert($switched && $head == TUNNEL_HEAD, 'nothing of libhttp\'s went out before the taker\'s head');
-    assert($more && $heard == 'ping', 'bytes both ways on the taken fd');
+    assert($more && $heard == 'ping', 'bytes both ways on the taken link');
     assert($closed, 'the taker\'s close reaches the client');
 }
 
@@ -238,10 +240,10 @@ test resume_serves_the_next_request_on_the_connection {
     bool $sent = $c->send("GET /hand HTTP/1.1\r\nHost: x\r\n\r\n");
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
+    tcp::Link $link = $seen->link(0);
 
     // the test thread is the taker's loop: answer, then give it back
-    bool $answered = answerOn($fd, $h, 'taken');
+    bool $answered = answerOn($link, $h, 'taken');
     string $first = $c->response();
 
     $h->resume('');
@@ -255,7 +257,7 @@ test resume_serves_the_next_request_on_the_connection {
     bool $handedAgain = waitFor($seen->ran, 2, 2000);
     http::Handoff $again = $seen->handoff(1);
 
-    http::http_close($seen->fd(1));
+    $seen->link(1)->close();
     $app->stop();
     $srv->join();
 
@@ -279,8 +281,8 @@ test resume_serves_a_pipelined_request_it_is_given {
     bool $sent = $c->send("GET /hand HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
-    bool $answered = answerOn($fd, $h, 'first');
+    tcp::Link $link = $seen->link(0);
+    bool $answered = answerOn($link, $h, 'first');
 
     // a field of the handoff cannot be passed to its own resume: copy it out
     string $rest = $h->early;
@@ -312,8 +314,8 @@ test resume_past_max_requests_closes {
     bool $sent = $c->send("GET /hand HTTP/1.1\r\nHost: x\r\n\r\n");
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
-    bool $answered = answerOn($fd, $h, 'last');
+    tcp::Link $link = $seen->link(0);
+    bool $answered = answerOn($link, $h, 'last');
     string $first = $c->response();
 
     $h->resume('');
@@ -339,8 +341,8 @@ test resume_of_a_closing_connection_closes {
     bool $sent = $c->send("GET /hand HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
-    bool $answered = answerOn($fd, $h, 'bye');
+    tcp::Link $link = $seen->link(0);
+    bool $answered = answerOn($link, $h, 'bye');
     string $first = $c->response();
 
     // given back anyway: the head said close, so it is not parked
@@ -371,7 +373,7 @@ test stop_does_not_wait_for_handed_off_connections {
     bool $sent = $c->send("GET /hand HTTP/1.1\r\nHost: x\r\n\r\n");
     bool $handed = waitFor($seen->ran, 1, 2000);
     http::Handoff $h = $seen->handoff(0);
-    int32 $fd = $seen->fd(0);
+    tcp::Link $link = $seen->link(0);
     time::instant $start = time::instant::now();
 
     $app->stop();
@@ -382,7 +384,7 @@ test stop_does_not_wait_for_handed_off_connections {
     $srv->join();
 
     // the taker still has a working connection after the stop
-    bool $answered = answerOn($fd, $h, 'late');
+    bool $answered = answerOn($link, $h, 'late');
     string $got = $c->response();
 
     // giving it back to a stopped server closes it
@@ -392,7 +394,7 @@ test stop_does_not_wait_for_handed_off_connections {
 
     assert($sent && $handed, 'taken');
     assert($returned && $took < time::duration::millis(1000), 'listen returned without waiting on it');
-    assert($answered && $got->ends('late'), 'the taken fd outlives the server');
+    assert($answered && $got->ends('late'), 'the taken link outlives the server');
     assert($closed, 'and a resume after the stop closes it');
 }
 
@@ -411,7 +413,7 @@ test handoff_head_for_head_and_http10 {
     http::Handoff $h = $seen->handoff(0);
     string $headHead = $h->head(200, $none, -1);
 
-    http::http_close($seen->fd(0));
+    $seen->link(0)->close();
 
     Client $old = Client($app->port());
     bool $sentOld = $old->send("GET /hand HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
@@ -420,7 +422,7 @@ test handoff_head_for_head_and_http10 {
     string $sized = $ten->head(200, $none, 2);
     string $unsized = $ten->head(200, $none, -1);
 
-    http::http_close($seen->fd(1));
+    $seen->link(1)->close();
     $app->stop();
     $srv->join();
 
@@ -584,42 +586,4 @@ test shut_waits_for_a_resume_in_progress {
     assert($waited, 'shut did not return while a resume was parking');
     assert($stoppingAlready, 'yet later resumes already see it');
     assert($done->returned->load(), 'and returned once the resume was done');
-}
-
-#[group: "handoff"]
-test set_blocking_clears_only_the_nonblocking_flag {
-    string $host = '127.0.0.1';
-    int32 $lfd = http::http_listen($host->cstr(), 0, 16);
-    http::Conn $c = dialOrDie(http::http_port($lfd));
-    int32 $waiting = http::http_wait($lfd, 1, 1000);
-    string $peer = '';
-
-    $peer->reserve(64);
-
-    ptr<uint8> $dst = $peer->spare();
-    int32 $fd = http::http_accept_one($lfd, $dst, 64);
-    int32 $already = http::http_set_blocking($fd, 1);
-
-    http::http_set_blocking($fd, 0);
-
-    // non-blocking: a read with nothing there answers at once
-    string $buf = '';
-
-    $buf->reserve(16);
-
-    ptr<uint8> $into = $buf->spare();
-    isize $nothing = http::http_recv($fd, $into, 16);
-    int32 $restored = http::http_set_blocking($fd, 1);
-
-    // blocking again: the client's byte is what wakes this read
-    bool $sent = $c->writeAll('x');
-    isize $got = http::http_recv($fd, $into, 16);
-
-    http::http_close($fd);
-    http::http_close($lfd);
-
-    assert($waiting == 1 && $fd >= 0, 'accepted');
-    assert($already == 0, 'a blocking fd stays as it is');
-    assert($nothing < 0, 'non-blocking in between');
-    assert($restored == 0 && $sent && $got == 1, 'blocking again after set_blocking');
 }

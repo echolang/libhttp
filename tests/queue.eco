@@ -1,6 +1,6 @@
 /**
- * The job queue between reactors and workers. No network: a `fail` job's
- * fd is a tag the tests read back.
+ * The job queue between reactors and workers. No network: the id of a
+ * `fail` job's client is a tag the tests read back.
  */
 
 use std::thread;
@@ -8,7 +8,9 @@ use std::time;
 
 internal function tagged(int32 $n) : http::Job
 {
-    return http::Job::fail($n, 0, http::WireError::badRequest);
+    http::Client $client = http::Client($n as uint64, 0, '', LyingLink(), http::Shared());
+
+    return http::Job::fail($client, http::WireError::badRequest);
 }
 
 // the tag of a job, or -1 for nothing
@@ -19,7 +21,7 @@ internal function tagOf(http::Job? $job) : int32
     }
 
     return match ($j) {
-        http::Job::fail($fd, $home, $e) => $fd,
+        http::Job::fail($client, $e) => $client->id as int32,
         else => -2,
     };
 }

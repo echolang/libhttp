@@ -1,0 +1,9 @@
+/*
+ * HTTPS on 8443, and plain HTTP on 8080 that sends everyone there. Its own
+ * module, since it is the application that brings libtls, not libhttp.
+ */
+
+#[module: "https"]
+#[depends: "../.."]
+#[requires: "echolang/libtls" { version: "^0.1.0" }]
+#[sources: "main.eco"]

@@ -19,7 +19,7 @@ internal enum Mode
 
 public class Writer
 {
-    private Conn $conn;
+    private tcp::Link $link;
     private Shared $shared;
     private Mode $mode;
     private string $buf;
@@ -30,9 +30,9 @@ public class Writer
     private uint64 $length;
     private uint64 $written;
 
-    internal constructor(Conn $conn, Shared $shared, Mode $mode, uint64 $length)
+    internal constructor(tcp::Link $link, Shared $shared, Mode $mode, uint64 $length)
     {
-        $this->conn = $conn;
+        $this->link = $link;
         $this->shared = $shared;
         $this->mode = $mode;
         $this->buf = '';
@@ -161,7 +161,7 @@ public class Writer
 
     private function sendRaw(const string& $bytes) : bool
     {
-        if (!$this->conn->writeAll($bytes)) {
+        if (!sendAll($this->link, $bytes)) {
             $this->ok = false;
         }
 

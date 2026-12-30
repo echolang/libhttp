@@ -1,0 +1,84 @@
+/**
+ * The client end of a test: one connection, driven by hand.
+ */
+
+namespace http;
+
+/**
+ * A connection one owner reads and writes, closed when dropped. A class so
+ * `result<Conn, Error>` can hand one back without a move.
+ */
+internal class Conn
+{
+    private tcp::Link $link;
+
+    public constructor(tcp::Link $link)
+    {
+        $this->link = $link;
+    }
+
+    destructor()
+    {
+        $this->link->close();
+    }
+
+    internal static function dial(const string& $host, int32 $port) : result<Conn, Error>
+    {
+        tcp::Stream $s = guard tcp::Stream::connect(host: $host, $port as uint16, sendDeadline()) else ($e) {
+            return .error(.connect("{$e}"));
+        }
+
+        return .ok(Conn(clientLink($s)));
+    }
+
+    /**
+     * One read of at most `$most` bytes onto `$into`, waiting up to the
+     * send timeout. How many; 0 or less is the end.
+     */
+    internal function read(string& $into, usize $most) : isize
+    {
+        usize? $got = guard $this->link->read($into, $most, sendDeadline()) else {
+            return -1;
+        }
+
+        usize $n = guard $got else {
+            return -1;
+        }
+
+        return $n as isize;
+    }
+
+    /**
+     * Say nothing more comes, and close once the server has closed too.
+     */
+    internal function finish() : void
+    {
+        status<tcp::Error> $done = $this->link->finish(tcp::Deadline(ms: LINGER_MS));
+    }
+
+    /**
+     * Whether a read would answer now.
+     */
+    internal function readable() : bool
+    {
+        return $this->link->wait(.read, tcp::Deadline(ms: 0))->or(true);
+    }
+
+    internal function writeAll(const string& $bytes) : bool
+    {
+        return sendAll($this->link, $bytes);
+    }
+
+    internal function readAll(usize $cap) : string
+    {
+        string $out = '';
+
+        while ($out->size() < $cap) {
+            if ($this->read($out, $cap - $out->size()) <= 0) {
+                return $out;
+            }
+        }
+
+        return $out;
+    }
+}

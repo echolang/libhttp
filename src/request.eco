@@ -20,6 +20,12 @@ public struct Request
     public string $peer;
     public map<string, string> $params;
 
+    /**
+     * It came over TLS, from a server given `secure`. Behind a proxy that
+     * ends TLS itself this is false: ask the header it sets.
+     */
+    public bool $secure;
+
     public constructor(
         Method $method,
         const string& $target,
@@ -42,6 +48,7 @@ public struct Request
         $this->body = $body;
         $this->peer = $peer;
         $this->params = map<string, string>();
+        $this->secure = false;
     }
 
     /**

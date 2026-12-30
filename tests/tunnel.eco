@@ -269,7 +269,7 @@ test a_tunnel_counts_as_a_connection {
     $app->stop();
     $srv->join();
 
-    assert($refused->starts('HTTP/1.1 503 '), 'an open tunnel holds its connection slot');
+    assert(http::turnedAway($refused), 'an open tunnel holds its connection slot');
     assert($ended && $after->starts('HTTP/1.1 200 '), 'and gives it back when it ends');
 }
 
