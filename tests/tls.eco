@@ -1,0 +1,81 @@
+/**
+ * TLS for the tests. `echoc test --define tls` runs every suite that talks
+ * to a server over it: `serve` secures the server and `Conn` its client.
+ */
+
+use std::fs;
+
+namespace http;
+
+#[if: tls]
+internal const bool OVER_TLS = true;
+#[else]
+internal const bool OVER_TLS = false;
+#[end]
+
+/**
+ * A server's end with one of the test certificates, `ec` or `rsa`.
+ */
+internal function testServer(const string& $name = 'ec') : tls::Server
+{
+    tls::Server $s = guard tls::Server::load(certificate: "tests/certs/{$name}.pem", key: "tests/certs/{$name}.key") else ($e) {
+        die("tls server: {$e}");
+    }
+
+    return $s;
+}
+
+/**
+ * `$app` over TLS when this run is.
+ */
+internal function secured(Server $app) : void
+{
+    if (OVER_TLS) {
+        $app->secure(testServer());
+    }
+}
+
+/**
+ * `$s` as a TLS connection to `localhost`, not shaken hands yet.
+ */
+internal function testClient(tcp::Stream $s) : tls::Stream
+{
+    string $roots = guard fs::readfile('tests/certs/ca.pem') else ($e) {
+        die("ca.pem: {$e}");
+    }
+
+    tls::Client $c = guard tls::Client::trusting(roots: $roots) else ($e) {
+        die("tls client: {$e}");
+    }
+
+    tls::Stream $over = guard $c->connect($s, host: 'localhost') else ($e) {
+        die("tls connect: {$e}");
+    }
+
+    return $over;
+}
+
+/**
+ * `$s` as this run's clients speak: plain, or over TLS.
+ */
+internal function clientLink(tcp::Stream $s) : tcp::Link
+{
+    if (OVER_TLS) {
+        return testClient($s);
+    }
+
+    return $s;
+}
+
+/**
+ * Whether `$got` is what a full server answers: a 503 that says when to try
+ * again, or over TLS nothing at all.
+ */
+internal function turnedAway(const string& $got) : bool
+{
+    if (OVER_TLS) {
+        return $got->empty();
+    }
+
+    return $got->starts('HTTP/1.1 503 ') && $got->contains('Retry-After: 1\r\n');
+}

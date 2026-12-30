@@ -169,11 +169,11 @@ public class Outlet
     private bool $chunked;
     private Shared $shared;
 
-    internal constructor(int32 $fd, const Request& $request, bool $chunked, Shared $shared)
+    internal constructor(tcp::Link $link, const Request& $request, bool $chunked, Shared $shared)
     {
         $this->request = $request;
         $this->serial = $shared->sockets->add(1) + 1;
-        $this->wire = Wire($fd);
+        $this->wire = Wire($link);
         $this->chunked = $chunked;
         $this->shared = $shared;
     }
@@ -257,14 +257,9 @@ public class Outlet
         return $this->wire->deliver($bytes);
     }
 
-    internal function release() : void
+    internal function take() : void
     {
-        $this->wire->release();
-    }
-
-    internal function take() : int32
-    {
-        return $this->wire->take();
+        $this->wire->take();
     }
 }
 
@@ -273,10 +268,7 @@ public class Outlet
  */
 internal struct OutletConn
 {
-    public int32 $fd;
-
-    // which reactor holds it between beats
-    public int32 $home;
+    public Client $client;
     public Outlet $outlet;
     public Feed $feed;
 
@@ -332,8 +324,9 @@ internal enum OutletEvent
  * Event stream response: head, `onOpen`, outlet to the reactor. HEAD gets
  * the head alone.
  */
-internal function feedOut(Conn $conn, const Visit& $visit, const Request& $asked, Response $res, array<Home>& $homes, Shared $shared) : void
+internal function feedOut(const Slot& $slot, const Request& $asked, Response $res, array<Home>& $homes, Shared $shared) : void
 {
+    Client $client = $slot->client;
     Request $req = $res->origin ?? $asked;
     bool $head = methodEq($req->method, Method::head);
     bool $http11 = $req->version == 'HTTP/1.1';
@@ -349,23 +342,22 @@ internal function feedOut(Conn $conn, const Visit& $visit, const Request& $asked
 
     $res->headers->set('X-Accel-Buffering', 'no');
 
-    bool $sent = $conn->writeAll(renderHead($res, $length, Persist::close));
+    bool $sent = sendAll($client->link, renderHead($res, $length, Persist::close));
 
     if ($head) {
-        linger($conn, $homes, $visit->home, $shared);
+        linger($client, $homes, $shared);
         return;
     }
 
     if (!$sent) {
-        $shared->live->sub(1);
+        $client->close();
         return;
     }
 
-    // serveVisit only calls this for a response that feeds
+    // serveSlot only calls this for a response that feeds
     Feed $feed = guard $res->feed;
-    int32 $fd = $conn->release();
-    Outlet $outlet = Outlet($fd, $req, $http11, $shared);
-    OutletConn $oc = OutletConn($fd, $visit->home, $outlet, $feed, time::instant::now());
+    Outlet $outlet = Outlet($client->link, $req, $http11, $shared);
+    OutletConn $oc = OutletConn($client, $outlet, $feed, time::instant::now());
 
     $feed->runOpen($outlet);
     parkOutlet($oc, $homes, $shared);
@@ -390,7 +382,8 @@ internal function serveOutlet(OutletConn $oc, OutletEvent $event, array<Home>& $
             endOutlet($oc, $shared);
         },
         OutletEvent::closed => {
-            lingerOn($oc->outlet->take(), $homes, $oc->home, $shared);
+            $oc->outlet->take();
+            linger($oc->client, $homes, $shared);
             $oc->feed->runClose($oc->outlet);
         },
         OutletEvent::goingAway => {
@@ -409,7 +402,7 @@ internal function parkOutlet(OutletConn $oc, array<Home>& $homes, Shared $shared
         return;
     }
 
-    if (!$homes[$oc->home]->hand(Back::outlet($oc))) {
+    if (!$homes[$oc->client->home]->hand(Back::outlet($oc))) {
         endOutlet($oc, $shared);
     }
 }
@@ -428,7 +421,7 @@ internal function outletAway(OutletConn $oc, Shared $shared) : void
  */
 internal function endOutlet(OutletConn $oc, Shared $shared) : void
 {
-    $oc->outlet->release();
-    $shared->live->sub(1);
+    $oc->outlet->take();
+    $oc->client->finish();
     $oc->feed->runClose($oc->outlet);
 }

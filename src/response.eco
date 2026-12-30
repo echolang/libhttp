@@ -39,7 +39,7 @@ public struct Response
     // a tunnel's callback, which takes the connection over raw
     internal function<void(RawConn)>? $tunnel = null;
 
-    // a handoff's callback, which runs on the worker and may take the fd
+    // a handoff's callback, which runs on the worker and may take it
     internal function<void(Handoff)>? $handoff = null;
 
     // the open file of `Response(file:)`, which goes out with sendfile(2)
@@ -152,7 +152,7 @@ public struct Response
 
     /**
      * Hand the connection to `$fn` on the worker, inline, with nothing
-     * written. `$fn` calls `take()` to own the fd from then on, and later
+     * written. `$fn` calls `take()` to own the connection from then on, and later
      * `resume` to give it back for the next request. One that returns
      * without taking leaves the connection to libhttp, which closes it.
      * The status and body here are never sent; the headers, as the
@@ -431,51 +431,32 @@ internal function fileStatus(const io::ioerror& $e) : int32
 }
 
 /**
- * `$size` bytes of `$f` from `$from` onto the blocking `$sock` in the
- * kernel, in FILE_CHUNK steps, under the socket's send timeout as any
- * blocking write.
- */
-internal function sendFileTo(int32 $sock, const io::file& $f, uint64 $from, uint64 $size, const Shared& $shared) : Sent
-{
-    uint64 $at = $from;
-
-    // full on a blocking socket is its send timeout
-    return match (sendFileRun($sock, $f->fd(), $at, $from + $size, $shared)) {
-        FileRun::done => .done,
-        FileRun::unsupported => .unsupported,
-        else => .failed,
-    };
-}
-
-/**
- * How a run of sendfile steps ended.
+ * How a run of file steps ended.
  */
 internal enum FileRun
 {
     // every byte up to the end went
     case done;
 
-    // the socket took nothing more: non-blocking and full, or blocking and
-    // past its send timeout
+    // the client has no room for more now
     case full;
 
     // the client is gone, the file ended before its length, or the server
     // is stopping, as Writer::open() tells the read loop
     case failed;
 
-    // sendfile cannot serve this file, and nothing went yet: copy instead
+    // the system cannot send this file from the disk, and nothing went
+    // yet: copy instead
     case unsupported;
 }
 
 /**
- * sendfile `$src` onto `$sock` from `$at` up to `$end`, in FILE_CHUNK
- * steps, until it is all out or the socket takes no more. `$at` moves
- * with what went. SENDFILE_NONE with no progress this call is
- * unsupported: the caller copies instead. Mid-body it is a failure, the
- * head promised every byte. The one loop the blocking worker, the worker
- * trying without blocking, and the worker a reactor hands a file back to.
+ * `$src` onto `$link` from `$at` up to `$end`, in FILE_CHUNK steps, without
+ * waiting, until it is all out or the client takes no more. `$at` moves
+ * with what went. Unsupported with no progress this call: the caller copies
+ * instead. Mid-body it is a failure, the head promised every byte.
  */
-internal function sendFileRun(int32 $sock, int32 $src, uint64& $at, uint64 $end, const Shared& $shared) : FileRun
+internal function sendFileRun(tcp::Link& $link, int32 $src, uint64& $at, uint64 $end, const Shared& $shared) : FileRun
 {
     uint64 $began = $at;
 
@@ -484,41 +465,37 @@ internal function sendFileRun(int32 $sock, int32 $src, uint64& $at, uint64 $end,
             return .failed;
         }
 
-        isize $put = sendFileStep($sock, $src, $at, $end);
+        uint64 $want = $end - $at;
 
-        if ($put == RECV_AGAIN) {
-            return .full;
+        if ($want > FILE_CHUNK) {
+            $want = FILE_CHUNK;
         }
 
-        // this call sent nothing: the caller copies instead
-        if ($put == SENDFILE_NONE && $at == $began) {
-            return .unsupported;
-        }
+        usize? $put = guard $link->trySendFile($src, $at, $want) else ($e) {
+            if ($e->name() == 'unsupported' && $at == $began) {
+                return .unsupported;
+            }
 
-        // 0 is a file that ended before its length: the body falls short
-        if ($put <= 0) {
             return .failed;
         }
 
-        $at = $at + ($put as uint64);
+        usize $took = guard $put else {
+            return .full;
+        }
+
+        // 0 is a file that ended before its length: the body falls short
+        if ($took == 0) {
+            return .failed;
+        }
+
+        $at = $at + ($took as uint64);
     }
 
-    return .done;
-}
-
-/**
- * One sendfile of `$src` from `$at` toward `$end`, at most FILE_CHUNK:
- * what it sent, RECV_AGAIN, SENDFILE_NONE, or below 0 on failure.
- */
-internal function sendFileStep(int32 $sock, int32 $src, uint64 $at, uint64 $end) : isize
-{
-    uint64 $want = $end - $at;
-
-    if ($want > FILE_CHUNK) {
-        $want = FILE_CHUNK;
-    }
-
-    return http_sendfile($sock, $src, $at as int64, $want as usize);
+    return match (flushNow($link)) {
+        Flushed::out => .done,
+        Flushed::full => .full,
+        Flushed::failed => .failed,
+    };
 }
 
 /**

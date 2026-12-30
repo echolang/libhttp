@@ -1,7 +1,7 @@
 /**
  * One thread that owns every connection no worker is serving.
  *
- * It waits on the listen socket, the wake pipe, and idle or half-read
+ * It waits on the listener, its own wake, and idle or half-read
  * connections. A whole request goes to a worker. The reactor never
  * blocks on a client.
  *
@@ -30,9 +30,11 @@ internal const int32 IDLE_SWEEP_MS = 1000;
 internal const int64 IDLE_SWEEP_SHARE = 5;
 internal const int32 PAUSE_MS = 50;
 internal const int32 ACCEPT_BATCH = 64;
-internal const usize EVENT_BATCH = 256;
 internal const usize READ_MIN = 4096;
 internal const usize READ_CHUNK = 16384;
+
+// what the poller reports the listener by. connections count from 1
+internal const uint64 LISTENER = 0;
 
 /**
  * A connection the reactor holds: between requests, or part of the way
@@ -40,7 +42,7 @@ internal const usize READ_CHUNK = 16384;
  */
 internal struct Slot
 {
-    public string $peer;
+    public Client $client;
     public Framer $framer;
     public int32 $served;
 }
@@ -51,15 +53,18 @@ internal struct Slot
  */
 internal struct Linger
 {
+    public Client $client;
     public time::instant $since;
     public int64 $drained;
 }
 
 internal class Reactor
 {
-    private int32 $ev;
-    private int32 $listenFd;
-    private int32 $wakeRd;
+    private tcp::Poller $poller;
+    private tcp::Listener $listener;
+
+    // what every accepted connection is wrapped in, or none for plain HTTP
+    private tcp::Acceptor? $acceptor;
     private Limits $limits;
     private int32 $maxConns;
     private Shared $shared;
@@ -76,18 +81,30 @@ internal class Reactor
     private int32 $home;
     private int32 $acceptBatch;
 
-    private map<int32, Slot> $slots;
-    private map<int32, WsConn> $sockets;
-    private map<int32, OutletConn> $outlets;
-    private map<int32, Linger> $lingering;
+    // the id the next connection gets
+    private uint64 $next;
+
+    // connections in their handshake, waiting for the client's next word
+    private map<uint64, Greeting> $greeting;
+    private map<uint64, Slot> $slots;
+    private map<uint64, WsConn> $sockets;
+    private map<uint64, OutletConn> $outlets;
+    private map<uint64, Linger> $lingering;
 
     // responses a worker handed over half written, armed for writing
-    private map<int32, Outbound> $outbound;
+    private map<uint64, Outbound> $outbound;
 
     // slots part of the way through a request, which have head and body
-    // deadlines to keep every SWEEP_MS. may name an fd that has since gone
+    // deadlines to keep every SWEEP_MS. may name one that has since gone
     // idle or away; the sweep checks the slot itself and forgets those
-    private map<int32, bool> $active;
+    private map<uint64, bool> $active;
+
+    // connections with bytes to read that came off the socket already, which
+    // no poller reports: read again before the next wait
+    private array<uint64> $again;
+
+    // what a drain reads into, and drops
+    private string $scratch;
 
     // last look at the active slots and the lingering closes, and last
     // look at everything else, which happens every `$idleTick`
@@ -100,9 +117,8 @@ internal class Reactor
     private time::instant $pausedAt;
 
     public constructor(
-        int32 $ev,
-        int32 $listenFd,
-        int32 $wakeRd,
+        tcp::Listener $listener,
+        tcp::Acceptor? $acceptor,
         int32 $home,
         int32 $acceptBatch,
         Limits $limits,
@@ -110,12 +126,12 @@ internal class Reactor
         Shared $shared,
         JobQueue $jobs,
         thread::receiver<Back> $back,
-        Inbox $inbox
+        const Home& $own
     )
     {
-        $this->ev = $ev;
-        $this->listenFd = $listenFd;
-        $this->wakeRd = $wakeRd;
+        $this->poller = $own->poller;
+        $this->listener = $listener;
+        $this->acceptor = $acceptor;
         $this->home = $home;
         $this->acceptBatch = $acceptBatch;
         $this->limits = $limits;
@@ -123,14 +139,18 @@ internal class Reactor
         $this->shared = $shared;
         $this->jobs = $jobs;
         $this->back = $back;
-        $this->inbox = $inbox;
+        $this->inbox = $own->inbox;
         $this->checked = false;
-        $this->slots = map<int32, Slot>();
-        $this->sockets = map<int32, WsConn>();
-        $this->outlets = map<int32, OutletConn>();
-        $this->lingering = map<int32, Linger>();
-        $this->outbound = map<int32, Outbound>();
-        $this->active = map<int32, bool>();
+        $this->next = LISTENER + 1;
+        $this->again = array<uint64>();
+        $this->scratch = '';
+        $this->greeting = map<uint64, Greeting>();
+        $this->slots = map<uint64, Slot>();
+        $this->sockets = map<uint64, WsConn>();
+        $this->outlets = map<uint64, OutletConn>();
+        $this->lingering = map<uint64, Linger>();
+        $this->outbound = map<uint64, Outbound>();
+        $this->active = map<uint64, bool>();
         $this->swept = time::instant::now();
         $this->sweptIdle = time::instant::now();
         $this->idleTick = idleTickFor($limits);
@@ -143,44 +163,28 @@ internal class Reactor
      */
     internal function run() : status<Error>
     {
-        if (http_ev_listen($this->ev, $this->listenFd) != 0 || http_ev_arm($this->ev, $this->wakeRd, 0) != 0) {
-            return .error(.accept(lastError()));
+        guard $this->poller->share($this->listener, LISTENER) else ($e) {
+            return .error(.accept("{$e}"));
         }
 
-        array<int32> $ready = arr::room<int32>(EVENT_BATCH);
+        array<tcp::Event> $ready = array<tcp::Event>();
 
         while (true) {
-            int32 $wait = -1;
-
-            // deadlines need a sweep even when nothing is readable. a
-            // connection on a worker or in the inbox is in none of the maps
-            // yet, and may come back here to idle out, so any live one keeps
-            // the sweep going. only requests in progress, lingering closes
-            // and a paused listen need it every SWEEP_MS
-            if (!$this->active->empty() || !$this->lingering->empty() || $this->paused) {
-                $wait = SWEEP_MS;
-            } else if (!$this->slots->empty() || !$this->sockets->empty() || !$this->outlets->empty() || !$this->outbound->empty() || $this->shared->live->load() > 0) {
-                $wait = $this->idleTick->as_millis() as int32;
-            }
-
-            ptr<int32> $fds = $ready->spare();
-            int32 $n = http_ev_wait($this->ev, $fds, $ready->room() as int32, $wait);
-
-            if ($n < 0) {
-                return .error(.accept(lastError()));
+            guard $this->poller->wait($ready, $this->patience()) else ($e) {
+                return .error(.accept("{$e}"));
             }
 
             bool $woke = false;
-            usize $i = 0;
 
             $this->checked = false;
 
-            while ($i < ($n as usize)) {
-                int32 $fd = $fds:$[$i];
+            foreach ($ready as const &$event) {
+                if ($event->woken()) {
+                    $woke = true;
+                    continue;
+                }
 
-                $i = $i + 1;
-
-                if ($fd == $this->listenFd) {
+                if ($event->token == LISTENER) {
                     guard $this->acceptAll() else ($e) {
                         return .error($e);
                     }
@@ -188,13 +192,7 @@ internal class Reactor
                     continue;
                 }
 
-                if ($fd == $this->wakeRd) {
-                    http_drain($this->wakeRd);
-                    $woke = true;
-                    continue;
-                }
-
-                $this->readable($fd);
+                $this->readable($event->token);
             }
 
             if ($woke) {
@@ -205,8 +203,68 @@ internal class Reactor
                 $this->adoptReturned();
             }
 
+            $this->readAgain();
             $this->sweep();
         }
+    }
+
+    /**
+     * How long the next wait may be. Deadlines need a sweep even when
+     * nothing is readable. A connection on a worker or in the inbox is in
+     * none of the maps yet, and may come back here to idle out, so any live
+     * one keeps the sweep going. Only requests in progress, lingering closes
+     * and a paused listen need it every SWEEP_MS.
+     */
+    private const function patience() : tcp::Deadline
+    {
+        if (!$this->again->empty()) {
+            return tcp::Deadline(ms: 0);
+        }
+
+        if (!$this->active->empty() || !$this->greeting->empty() || !$this->lingering->empty() || $this->paused) {
+            return tcp::Deadline(ms: SWEEP_MS as int64);
+        }
+
+        if (!$this->slots->empty() || !$this->sockets->empty() || !$this->outlets->empty() || !$this->outbound->empty() || $this->shared->live->load() > 0) {
+            return tcp::Deadline(after: $this->idleTick);
+        }
+
+        return tcp::Deadline::never();
+    }
+
+    /**
+     * One more read for each connection that had bytes left under its link.
+     * One each: what still has some after it waits for the next round, so a
+     * client that never stops sending cannot hold the reactor.
+     */
+    private function readAgain() : void
+    {
+        if ($this->again->empty()) {
+            return;
+        }
+
+        array<uint64> $ids = $this->again;
+
+        $this->again = array<uint64>();
+
+        foreach ($ids as $id) {
+            $this->readable($id);
+        }
+    }
+
+    /**
+     * Wait for `$client` to send more. True, with nothing armed, when bytes
+     * are here already: those are read before the next wait. False when it
+     * cannot be watched any more.
+     */
+    private function listenTo(Client& $client) : bool
+    {
+        if ($client->link->buffered()) {
+            $this->again[] = $client->id;
+            return true;
+        }
+
+        return $client->arm($this->poller, .read);
     }
 
     /**
@@ -215,60 +273,35 @@ internal class Reactor
      */
     internal function shutdown() : void
     {
-        array<int32> $fds = $this->slots->keys();
-        usize $n = $fds->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            $this->drop($fds[$i]);
-            $i = $i + 1;
+        foreach ($this->greeting->keys() as $id) {
+            $this->ungreet($id);
         }
 
-        array<int32> $open = $this->sockets->keys();
-
-        $n = $open->count();
-        $i = 0;
-
-        while ($i < $n) {
-            $this->hand($open[$i], WsEvent::goingAway);
-            $i = $i + 1;
+        foreach ($this->slots->keys() as $id) {
+            $this->drop($id);
         }
 
-        array<int32> $streams = $this->outlets->keys();
-
-        $n = $streams->count();
-        $i = 0;
-
-        while ($i < $n) {
-            $this->handOutlet($streams[$i], OutletEvent::goingAway);
-            $i = $i + 1;
+        foreach ($this->sockets->keys() as $id) {
+            $this->hand($id, WsEvent::goingAway);
         }
 
-        array<int32> $closing = $this->lingering->keys();
+        foreach ($this->outlets->keys() as $id) {
+            $this->handOutlet($id, OutletEvent::goingAway);
+        }
 
-        $n = $closing->count();
-        $i = 0;
-
-        while ($i < $n) {
-            $this->unlinger($closing[$i]);
-            $i = $i + 1;
+        foreach ($this->lingering->keys() as $id) {
+            $this->unlinger($id);
         }
 
         // half-written responses finish on a worker, the way in-flight
         // requests do when the server stops
-        array<int32> $writing = $this->outbound->keys();
-
-        $n = $writing->count();
-        $i = 0;
-
-        while ($i < $n) {
-            Outbound $o = $this->outbound->take($writing[$i]);
+        foreach ($this->outbound->keys() as $id) {
+            Outbound $o = $this->outbound->take($id);
 
             $this->jobs->send(Job::flush(mv $o));
-            $i = $i + 1;
         }
 
-        closeParked($this->inbox, $this->shared);
+        closeParked($this->inbox);
     }
 
     private function acceptAll() : status<Error>
@@ -282,87 +315,120 @@ internal class Reactor
         while ($round < $this->acceptBatch) {
             $round = $round + 1;
 
-            string $peer = '';
+            tcp::Stream? $taken = guard $this->listener->tryAccept() else ($e) {
+                match ($e) {
+                    tcp::Error::tooManyFiles($sys) => {
+                        // out of descriptors: stop listening a moment instead of spinning on it
+                        status<tcp::Error> $quiet = $this->poller->remove($this->listener);
 
-            $peer->reserve(64);
+                        $this->paused = true;
+                        $this->pausedAt = time::instant::now();
+                        return .ok;
+                    },
+                    tcp::Error::closed => {
+                        return .error(.accept("{$e}"));
+                    },
+                    else => {
+                        // that one connection died on the way in
+                        continue;
+                    },
+                }
+            }
 
-            usize $room = $peer->room();
-            ptr<uint8> $dst = $peer->spare();
-            int32 $fd = http_accept_one($this->listenFd, $dst, $room as int32);
-
-            if ($fd == ACCEPT_AGAIN) {
+            tcp::Stream $stream = guard $taken else {
                 return .ok;
             }
 
-            if ($fd < 0) {
-                if (http_is_fd_limit() != 0) {
-                    // out of descriptors: stop listening a moment instead of spinning on EMFILE
-                    http_ev_drop($this->ev, $this->listenFd);
-                    $this->paused = true;
-                    $this->pausedAt = time::instant::now();
-                    return .ok;
-                }
-
-                if (http_is_badfd() != 0) {
-                    return .error(.accept(lastError()));
-                }
-
-                continue;
-            }
-
-            usize $pn = 0;
-
-            while ($pn < $room) {
-                if ($dst:$[$pn] == 0) {
-                    break;
-                }
-
-                $pn = $pn + 1;
-            }
-
-            $peer->commit($pn);
-
             if ($behind || $this->shared->live->load() >= $this->maxConns) {
-                reject($fd);
+                if ($this->acceptor == null) {
+                    reject($stream);
+                } else {
+                    // a 503 would need a handshake first, which is what
+                    // there is no room for
+                    $stream->close();
+                }
+
                 continue;
             }
 
-            $this->shared->live->add(1);
-            $this->slots[$fd] = Slot($peer, Framer(), 0);
+            uint64 $id = $this->next;
 
-            if (http_ev_arm($this->ev, $fd, 1) != 0) {
-                $this->drop($fd);
+            $this->next = $this->next + 1;
+
+            if ($this->acceptor != null) {
+                tcp::Acceptor $acceptor = guard $this->acceptor;
+                tcp::Link $link = guard $acceptor->wrap($stream) else {
+                    // it closed the stream
+                    continue;
+                }
+
+                $this->greetHere(Greeting(Client($id, $this->home, "{$stream->peer}", $link, $this->shared), time::instant::now()));
+                continue;
             }
+
+            Client $client = Client($id, $this->home, "{$stream->peer}", $stream, $this->shared);
+
+            $this->slots[$id] = Slot($client, Framer(), 0);
+            $this->arm($client);
         }
 
         return .ok;
     }
 
-    private function readable(int32 $fd) : void
+    /**
+     * Wait for the client's next word in a handshake.
+     */
+    private function greetHere(Greeting $g) : void
     {
-        if (!$this->slots->has($fd)) {
-            if ($this->sockets->has($fd)) {
-                $this->socketReadable($fd);
+        Client $client = $g->client;
+
+        $this->greeting[$client->id] = $g;
+
+        if (!$client->arm($this->poller, .read)) {
+            $this->ungreet($client->id);
+        }
+    }
+
+    /**
+     * Give up on a handshake.
+     */
+    private function ungreet(uint64 $id) : void
+    {
+        Greeting $gone = $this->greeting->take($id);
+
+        $gone->client->close();
+    }
+
+    private function readable(uint64 $id) : void
+    {
+        if (!$this->slots->has($id)) {
+            if ($this->greeting->has($id)) {
+                $this->jobs->send(Job::greet($this->greeting->take($id)));
                 return;
             }
 
-            if ($this->outlets->has($fd)) {
-                $this->outletReadable($fd);
+            if ($this->sockets->has($id)) {
+                $this->socketReadable($id);
                 return;
             }
 
-            if ($this->lingering->has($fd)) {
-                $this->lingerReadable($fd);
+            if ($this->outlets->has($id)) {
+                $this->outletReadable($id);
                 return;
             }
 
-            if ($this->outbound->has($fd)) {
-                $this->writable($fd);
+            if ($this->lingering->has($id)) {
+                $this->lingerReadable($id);
+                return;
+            }
+
+            if ($this->outbound->has($id)) {
+                $this->writable($id);
                 return;
             }
 
             // parked and armed before this wait returned. still unknown
-            // after one look: stale
+            // after one look: gone
             if ($this->checked) {
                 return;
             }
@@ -370,68 +436,68 @@ internal class Reactor
             $this->checked = true;
             $this->adoptInbox();
 
-            if (!$this->slots->has($fd)) {
+            if (!$this->slots->has($id)) {
                 return;
             }
         }
 
-        isize $got = recvInto($fd, $this->slots->at($fd)->framer->buffer);
+        Slot& $slot = $this->slots->at($id);
 
-        if ($got == RECV_AGAIN) {
-            $this->arm($fd);
-            return;
+        match (recvInto($slot->client->link, $slot->framer->buffer)) {
+            Got::bytes => {
+                $this->process($id);
+            },
+            Got::none => {
+                $this->arm($slot->client);
+            },
+            Got::end => {
+                // the client closed, mid-request or not. nothing to answer
+                $this->drop($id);
+            },
         }
-
-        // the client closed, mid-request or not. nothing to answer
-        if ($got <= 0) {
-            $this->drop($fd);
-            return;
-        }
-
-        $this->process($fd);
     }
 
     /**
      * Advance the Framer: wait for more, send the 100, or hand to a worker.
      */
-    private function process(int32 $fd) : void
+    private function process(uint64 $id) : void
     {
         bool $more = true;
 
         while ($more) {
             $more = false;
 
-            Step $step = $this->slots->at($fd)->framer->advance($this->limits);
+            Step $step = $this->slots->at($id)->framer->advance($this->limits);
 
             match ($step) {
                 Step::needMore => {
-                    if ($this->slots->at($fd)->framer->midRequest()) {
-                        $this->active[$fd] = true;
+                    if ($this->slots->at($id)->framer->midRequest()) {
+                        $this->active[$id] = true;
                     }
 
-                    $this->arm($fd);
+                    $this->arm($this->slots->at($id)->client);
                 },
                 Step::sendContinue => {
                     string $interim = 'HTTP/1.1 100 Continue\r\n\r\n';
-                    isize $put = http_send_now($fd, $interim->data(), $interim->size());
+                    tcp::Link $link = $this->slots->at($id)->client->link;
 
                     // 25 bytes into an empty send buffer. short means the client is gone
-                    if ($put != ($interim->size() as isize)) {
-                        $this->drop($fd);
+                    if (sendNow($link, $interim, 0) != ($interim->size() as isize)) {
+                        $this->drop($id);
                     } else {
                         $more = true;
                     }
                 },
                 Step::ready => {
                     // the whole slot moves. the request inside it is never copied here
-                    Slot $slot = $this->slots->take($fd);
+                    Slot $slot = $this->slots->take($id);
 
-                    $this->jobs->send(Job::serve(Visit($fd, $this->home, mv $slot)));
+                    $this->jobs->send(Job::serve(mv $slot));
                 },
                 Step::fail($e) => {
-                    Slot $gone = $this->slots->take($fd);
+                    Slot $gone = $this->slots->take($id);
 
-                    $this->jobs->send(Job::fail($fd, $this->home, $e));
+                    $this->jobs->send(Job::fail($gone->client, $e));
                 },
             }
         }
@@ -445,6 +511,9 @@ internal class Reactor
             match ($p) {
                 thread::poll<Back>::item($returned) => {
                     match ($returned) {
+                        Back::greet($g) => {
+                            $this->greetHere($g);
+                        },
                         Back::kept($parked) => {
                             $this->adopt($parked);
                         },
@@ -454,12 +523,12 @@ internal class Reactor
                         Back::outlet($oc) => {
                             $this->adoptOutlet($oc);
                         },
-                        Back::linger($fd) => {
-                            $this->lingerHere($fd);
+                        Back::linger($client) => {
+                            $this->lingerHere($client);
                         },
-                        Back::rearm($fd) => {
-                            if ($this->slots->has($fd)) {
-                                $this->arm($fd);
+                        Back::rearm($id) => {
+                            if ($this->slots->has($id)) {
+                                $this->arm($this->slots->at($id)->client);
                             }
                         },
                         Back::write($o) => {
@@ -480,12 +549,12 @@ internal class Reactor
      */
     private function adoptOutbound(Outbound $o) : void
     {
-        int32 $fd = $o->fd;
+        Client $client = $o->client;
 
-        $this->outbound[$fd] = mv $o;
+        $this->outbound[$client->id] = mv $o;
 
-        if (http_ev_arm_write($this->ev, $fd) != 0) {
-            $this->unsend($fd);
+        if (!$client->arm($this->poller, .write)) {
+            $this->unsend($client->id);
         }
     }
 
@@ -494,97 +563,88 @@ internal class Reactor
      * Then the connection waits for its next request, or lingers, as it
      * would have after a worker wrote it whole.
      */
-    private function writable(int32 $fd) : void
+    private function writable(uint64 $id) : void
     {
-        isize $got = 0;
-        bool $out = false;
-        bool $file = false;
+        Outbound& $o = $this->outbound->at($id);
+        Client $client = $o->client;
 
-        {
-            Outbound& $o = $this->outbound->at($fd);
-
-            if ($o->at < $o->bytes->size()) {
-                $got = sendNow($fd, $o->bytes, $o->at);
-
-                if ($got > ($o->at as isize)) {
-                    $o->at = $got as usize;
-                    $o->since = time::instant::now();
-                }
-            }
-
-            $out = $o->at >= $o->bytes->size() && $o->fileAt >= $o->fileEnd;
-            $file = $got >= 0 && $o->at >= $o->bytes->size() && !$out;
-        }
+        isize $got = sendNow($client->link, $o->bytes, $o->at);
 
         if ($got < 0) {
-            $this->unsend($fd);
+            $this->unsend($id);
             return;
         }
 
-        // the file part goes from a worker: sendfile reads the disk, and a
+        if ($got > ($o->at as isize)) {
+            $o->at = $got as usize;
+            $o->since = time::instant::now();
+        }
+
+        bool $out = $o->at >= $o->bytes->size();
+
+        // the file part goes from a worker: it reads the disk, and a
         // page-cache miss here would stall every connection this reactor
         // has. the write interest fired once, so nothing reports here
         // while the worker holds it
-        if ($file) {
-            Outbound $o = $this->outbound->take($fd);
+        if ($out && $o->fileAt < $o->fileEnd) {
+            Outbound $file = $this->outbound->take($id);
 
-            $this->jobs->send(Job::write(mv $o, $this->home));
+            $this->jobs->send(Job::write(mv $file));
             return;
         }
 
+        if ($out) {
+            match (flushNow($client->link)) {
+                Flushed::out => {
+                },
+                Flushed::full => {
+                    $out = false;
+                },
+                Flushed::failed => {
+                    $this->unsend($id);
+                    return;
+                },
+            }
+        }
+
         if (!$out) {
-            if (http_ev_arm_write($this->ev, $fd) != 0) {
-                $this->unsend($fd);
+            if (!$client->arm($this->poller, .write)) {
+                $this->unsend($id);
             }
 
             return;
         }
 
-        Outbound $done = $this->outbound->take($fd);
+        Outbound $done = $this->outbound->take($id);
 
         $this->shared->outbound->sub($done->charged);
         closeSource($done->src);
 
-        // a worker may have it next, and workers write blocking
-        if ($done->toggled && http_set_blocking($fd, 1) != 0) {
-            http_close($fd);
-            $this->shared->live->sub(1);
-            return;
-        }
-
         if ($done->close || $this->shared->stopping->load()) {
             // the client is gone already. nothing to drain
-            if (http_shut_write($fd) != 0) {
-                http_close($fd);
-                $this->shared->live->sub(1);
+            if (!shutWrite($client->link)) {
+                $client->close();
                 return;
             }
 
-            $this->lingerHere($fd);
+            $this->lingerHere($client);
             return;
         }
 
-        $this->slots[$fd] = Slot($done->peer, Framer($done->rest), $done->served);
-
-        // pipelined bytes came with it: the next request may be whole already
-        if ($done->rest->empty()) {
-            $this->arm($fd);
-        } else {
-            $this->process($fd);
-        }
+        $this->adopt(Parked($client, $done->rest, $done->served));
     }
 
     /**
      * Give up on a response: the client went away, or took nothing for
      * SEND_TIMEOUT_SECS.
      */
-    private function unsend(int32 $fd) : void
+    private function unsend(uint64 $id) : void
     {
-        if (!$this->outbound->has($fd)) {
+        if (!$this->outbound->has($id)) {
             return;
         }
 
-        Outbound $gone = $this->outbound->take($fd);
+        Outbound $gone = $this->outbound->take($id);
 
         abandon($gone, $this->shared);
     }
@@ -593,48 +653,48 @@ internal class Reactor
      * Drain a lingering connection. Closes on hangup, or once it has sent
      * more than a client with nothing left would.
      */
-    private function lingerReadable(int32 $fd) : void
+    private function lingerReadable(uint64 $id) : void
     {
-        int64 $got = http_drain_now($fd);
+        Linger& $l = $this->lingering->at($id);
+        int64 $got = drainNow($l->client->link, $this->scratch);
 
         if ($got < 0) {
-            $this->unlinger($fd);
+            $this->unlinger($id);
             return;
         }
 
-        Linger& $l = $this->lingering->at($fd);
-
         $l->drained = $l->drained + $got;
 
-        if ($l->drained > LINGER_CAP || http_ev_arm($this->ev, $fd, 1) != 0) {
-            $this->unlinger($fd);
+        if ($l->drained > LINGER_CAP || !$this->listenTo($l->client)) {
+            $this->unlinger($id);
         }
     }
 
     /**
      * Drain a connection whose write side is shut until the client is done.
      */
-    private function lingerHere(int32 $fd) : void
+    private function lingerHere(Client $client) : void
     {
-        $this->lingering[$fd] = Linger(time::instant::now(), 0);
+        $this->lingering[$client->id] = Linger($client, time::instant::now(), 0);
 
-        if (http_ev_arm($this->ev, $fd, 1) != 0) {
-            $this->unlinger($fd);
+        if (!$this->listenTo($client)) {
+            $this->unlinger($client->id);
         }
     }
 
-    private function unlinger(int32 $fd) : void
+    private function unlinger(uint64 $id) : void
     {
-        if (!$this->lingering->remove($fd)) {
+        if (!$this->lingering->has($id)) {
             return;
         }
 
-        http_close($fd);
-        $this->shared->live->sub(1);
+        Linger $gone = $this->lingering->take($id);
+
+        $gone->client->close();
     }
 
     /**
-     * Adopt parked connections. Each fd is already armed; this only gives
+     * Adopt parked connections. Each is already armed; this only gives
      * it a slot.
      */
     private function adoptInbox() : void
@@ -647,94 +707,85 @@ internal class Reactor
     }
 
     /**
-     * A kept connection with bytes already buffered, so it goes straight to
-     * processing. One with none is parked through the inbox instead.
+     * A kept connection whose next request may be here already, so it goes
+     * straight to processing. With nothing buffered that only arms it.
      */
     private function adopt(Parked $parked) : void
     {
         $this->slotFor($parked);
-        $this->process($parked->fd);
+        $this->process($parked->client->id);
     }
 
     private function slotFor(const Parked& $parked) : void
     {
-        $this->slots[$parked->fd] = Slot($parked->peer, Framer($parked->rest), $parked->served);
+        $this->slots[$parked->client->id] = Slot($parked->client, Framer($parked->rest), $parked->served);
     }
 
     private function adoptSocket(WsConn $ws) : void
     {
-        int32 $fd = $ws->fd;
+        uint64 $id = $ws->client->id;
         bool $pending = !$ws->reader->buffer->empty();
 
-        $this->sockets[$fd] = $ws;
+        $this->sockets[$id] = $ws;
 
         // frames behind the last one never make the socket readable again
         if ($pending) {
-            $this->socketProcess($fd);
+            $this->socketProcess($id);
             return;
         }
 
-        $this->armSocket($fd);
+        $this->armSocket($id);
     }
 
-    private function socketReadable(int32 $fd) : void
+    private function socketReadable(uint64 $id) : void
     {
-        isize $got = 0;
+        WsConn& $ws = $this->sockets->at($id);
 
-        {
-            WsConn& $ws = $this->sockets->at($fd);
-
-            $got = recvInto($fd, $ws->reader->buffer);
-
-            if ($got > 0) {
+        match (recvInto($ws->client->link, $ws->reader->buffer)) {
+            Got::bytes => {
                 $ws->hear();
-            }
+                $this->socketProcess($id);
+            },
+            Got::none => {
+                $this->armSocket($id);
+            },
+            Got::end => {
+                // the client went away without a close frame. 1006, and onClose runs
+                $this->hand($id, WsEvent::gone);
+            },
         }
-
-        if ($got == RECV_AGAIN) {
-            $this->armSocket($fd);
-            return;
-        }
-
-        // the client went away without a close frame. 1006, and onClose runs
-        if ($got <= 0) {
-            $this->hand($fd, WsEvent::gone);
-            return;
-        }
-
-        $this->socketProcess($fd);
     }
 
     /**
      * Decode buffered frames. Hand a worker the first thing that needs
      * one. A pong needs nothing; decoding continues past it.
      */
-    private function socketProcess(int32 $fd) : void
+    private function socketProcess(uint64 $id) : void
     {
         while (true) {
-            WsStep $step = $this->sockets->at($fd)->reader->advance($this->limits->maxMessage);
+            WsStep $step = $this->sockets->at($id)->reader->advance($this->limits->maxMessage);
 
             match ($step) {
                 WsStep::needMore => {
-                    $this->armSocket($fd);
+                    $this->armSocket($id);
                     return;
                 },
                 WsStep::pong => {
                 },
                 WsStep::message($m) => {
-                    $this->hand($fd, WsEvent::message($m));
+                    $this->hand($id, WsEvent::message($m));
                     return;
                 },
                 WsStep::ping($payload) => {
-                    $this->hand($fd, WsEvent::ping($payload));
+                    $this->hand($id, WsEvent::ping($payload));
                     return;
                 },
                 WsStep::close($code, $reason) => {
-                    $this->hand($fd, WsEvent::close($code, $reason));
+                    $this->hand($id, WsEvent::close($code, $reason));
                     return;
                 },
                 WsStep::fail($code) => {
-                    $this->hand($fd, WsEvent::fail($code));
+                    $this->hand($id, WsEvent::fail($code));
                     return;
                 },
             }
@@ -744,56 +795,56 @@ internal class Reactor
     /**
      * Take the socket off this reactor and give a worker `$event`.
      */
-    private function hand(int32 $fd, WsEvent $event) : void
+    private function hand(uint64 $id, WsEvent $event) : void
     {
-        WsConn $ws = $this->sockets->take($fd);
+        WsConn $ws = $this->sockets->take($id);
 
         $this->jobs->send(Job::ws(mv $ws, $event));
     }
 
-    private function armSocket(int32 $fd) : void
+    private function armSocket(uint64 $id) : void
     {
-        if (http_ev_arm($this->ev, $fd, 1) != 0) {
-            $this->hand($fd, WsEvent::gone);
+        if (!$this->listenTo($this->sockets->at($id)->client)) {
+            $this->hand($id, WsEvent::gone);
         }
     }
 
     private function adoptOutlet(OutletConn $oc) : void
     {
-        int32 $fd = $oc->fd;
+        uint64 $id = $oc->client->id;
 
-        $this->outlets[$fd] = $oc;
-        $this->armOutlet($fd);
+        $this->outlets[$id] = $oc;
+        $this->armOutlet($id);
     }
 
     /**
      * A client of an event stream sends nothing. Whatever it does send is
      * read and dropped; its end of the connection closing ends the stream.
      */
-    private function outletReadable(int32 $fd) : void
+    private function outletReadable(uint64 $id) : void
     {
-        if (http_drain_now($fd) < 0) {
-            $this->handOutlet($fd, OutletEvent::gone);
+        if (drainNow($this->outlets->at($id)->client->link, $this->scratch) < 0) {
+            $this->handOutlet($id, OutletEvent::gone);
             return;
         }
 
-        $this->armOutlet($fd);
+        $this->armOutlet($id);
     }
 
     /**
      * Take the outlet off this reactor and give a worker `$event`.
      */
-    private function handOutlet(int32 $fd, OutletEvent $event) : void
+    private function handOutlet(uint64 $id, OutletEvent $event) : void
     {
-        OutletConn $oc = $this->outlets->take($fd);
+        OutletConn $oc = $this->outlets->take($id);
 
         $this->jobs->send(Job::outlet(mv $oc, $event));
     }
 
-    private function armOutlet(int32 $fd) : void
+    private function armOutlet(uint64 $id) : void
     {
-        if (http_ev_arm($this->ev, $fd, 1) != 0) {
-            $this->handOutlet($fd, OutletEvent::gone);
+        if (!$this->listenTo($this->outlets->at($id)->client)) {
+            $this->handOutlet($id, OutletEvent::gone);
         }
     }
 
@@ -806,8 +857,8 @@ internal class Reactor
     private function sweep() : void
     {
         if ($this->paused && $this->pausedAt->elapsed() >= time::duration::millis(PAUSE_MS)) {
-            $this->paused = false;
-            http_ev_listen($this->ev, $this->listenFd);
+            $this->paused = !$this->poller->share($this->listener, LISTENER)->has_value();
+            $this->pausedAt = time::instant::now();
         }
 
         time::instant $now = time::instant::now();
@@ -834,8 +885,30 @@ internal class Reactor
             $this->sweepActive($now);
         }
 
+        if (!$this->greeting->empty()) {
+            $this->sweepGreeting($now);
+        }
+
         if (!$this->lingering->empty()) {
             $this->sweepLingering($now);
+        }
+    }
+
+    /**
+     * Handshakes get as long as a request's head does.
+     */
+    private function sweepGreeting(time::instant $now) : void
+    {
+        array<uint64> $late = array<uint64>();
+
+        foreach ($this->greeting as $id => const &$g) {
+            if ($now - $g->since >= $this->limits->headerTimeout) {
+                $late[] = $id;
+            }
+        }
+
+        foreach ($late as $id) {
+            $this->ungreet($id);
         }
     }
 
@@ -845,24 +918,20 @@ internal class Reactor
      */
     private function sweepSlots(time::instant $now) : void
     {
-        array<int32> $late = array<int32>();
+        array<uint64> $late = array<uint64>();
 
-        foreach ($this->slots as $fd => const &$slot) {
+        foreach ($this->slots as $id => const &$slot) {
             match ($slot->framer->expiredAt($this->limits, $now)) {
                 Expiry::none => {
                 },
                 else => {
-                    $late[] = $fd;
+                    $late[] = $id;
                 },
             }
         }
 
-        usize $n = $late->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            $this->expire($late[$i], $now);
-            $i = $i + 1;
+        foreach ($late as $id) {
+            $this->expire($id, $now);
         }
 
         if (!$this->active->empty()) {
@@ -875,112 +944,84 @@ internal class Reactor
      */
     private function sweepActive(time::instant $now) : void
     {
-        array<int32> $fds = $this->active->keys();
-        usize $n = $fds->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            int32 $fd = $fds[$i];
-
-            $i = $i + 1;
-
-            if (!$this->slots->has($fd) || !$this->slots->at($fd)->framer->midRequest()) {
-                $this->active->remove($fd);
+        foreach ($this->active->keys() as $id) {
+            if (!$this->slots->has($id) || !$this->slots->at($id)->framer->midRequest()) {
+                $this->active->remove($id);
                 continue;
             }
 
-            $this->expire($fd, $now);
+            $this->expire($id, $now);
         }
     }
 
     /**
-     * Close or 408 the slot at `$fd` if its deadline passed.
+     * Close or 408 the slot at `$id` if its deadline passed.
      */
-    private function expire(int32 $fd, time::instant $now) : void
+    private function expire(uint64 $id, time::instant $now) : void
     {
-        Expiry $late = $this->slots->at($fd)->framer->expiredAt($this->limits, $now);
+        Expiry $late = $this->slots->at($id)->framer->expiredAt($this->limits, $now);
 
         match ($late) {
             Expiry::none => {
             },
             Expiry::idle => {
-                $this->active->remove($fd);
-                $this->drop($fd);
+                $this->active->remove($id);
+                $this->drop($id);
             },
             Expiry::timeout => {
-                Slot $gone = $this->slots->take($fd);
+                Slot $gone = $this->slots->take($id);
 
-                $this->active->remove($fd);
+                $this->active->remove($id);
 
                 // armed while it was waiting: it must not report to the
                 // reactor once a worker owns it
-                http_ev_drop($this->ev, $fd);
-                $this->jobs->send(Job::fail($fd, $this->home, .timeout));
+                $gone->client->disarm($this->poller);
+                $this->jobs->send(Job::fail($gone->client, .timeout));
             },
         }
     }
 
     private function sweepLingering(time::instant $now) : void
     {
-        array<int32> $done = array<int32>();
+        array<uint64> $done = array<uint64>();
 
-        foreach ($this->lingering as $fd => const &$l) {
+        foreach ($this->lingering as $id => const &$l) {
             if ($now - $l->since >= time::duration::millis(LINGER_MS)) {
-                $done[] = $fd;
+                $done[] = $id;
             }
         }
 
-        usize $n = $done->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            $this->unlinger($done[$i]);
-            $i = $i + 1;
+        foreach ($done as $id) {
+            $this->unlinger($id);
         }
     }
 
     private function sweepOutbound(time::instant $now) : void
     {
-        array<int32> $stuck = array<int32>();
+        array<uint64> $stuck = array<uint64>();
 
-        foreach ($this->outbound as $fd => const &$o) {
+        foreach ($this->outbound as $id => const &$o) {
             if ($now - $o->since >= time::duration::secs(SEND_TIMEOUT_SECS)) {
-                $stuck[] = $fd;
+                $stuck[] = $id;
             }
         }
 
-        usize $n = $stuck->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            $this->unsend($stuck[$i]);
-            $i = $i + 1;
+        foreach ($stuck as $id) {
+            $this->unsend($id);
         }
     }
 
     private function sweepSockets() : void
     {
-        if ($this->sockets->empty()) {
-            return;
-        }
-
-        array<int32> $open = $this->sockets->keys();
-        usize $n = $open->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            int32 $fd = $open[$i];
-
-            $i = $i + 1;
-
-            WsEvent $due = guard $this->sockets->at($fd)->due($this->limits->pingInterval) else {
+        foreach ($this->sockets->keys() as $id) {
+            WsEvent $due = guard $this->sockets->at($id)->due($this->limits->pingInterval) else {
                 continue;
             }
 
             // armed while it was waiting: it must not report to the reactor
             // once a worker owns it
-            http_ev_drop($this->ev, $fd);
-            $this->hand($fd, $due);
+            $this->sockets->at($id)->client->disarm($this->poller);
+            $this->hand($id, $due);
         }
     }
 
@@ -990,48 +1031,40 @@ internal class Reactor
      */
     private function sweepOutlets() : void
     {
-        if ($this->outlets->empty()) {
-            return;
-        }
-
-        array<int32> $open = $this->outlets->keys();
-        usize $n = $open->count();
-        usize $i = 0;
-
-        while ($i < $n) {
-            int32 $fd = $open[$i];
-
-            $i = $i + 1;
-
-            OutletEvent $due = guard $this->outlets->at($fd)->due($this->limits->beatInterval) else {
+        foreach ($this->outlets->keys() as $id) {
+            OutletEvent $due = guard $this->outlets->at($id)->due($this->limits->beatInterval) else {
                 continue;
             }
 
             // armed while it was waiting: it must not report to the reactor
             // once a worker owns it
-            http_ev_drop($this->ev, $fd);
-            $this->handOutlet($fd, $due);
-        }
-    }
-
-    private function arm(int32 $fd) : void
-    {
-        if (http_ev_arm($this->ev, $fd, 1) != 0) {
-            $this->drop($fd);
+            $this->outlets->at($id)->client->disarm($this->poller);
+            $this->handOutlet($id, $due);
         }
     }
 
     /**
-     * Plain close, no answer owed. Also drops the fd from the event set.
+     * Wait for more of a slot's request, or drop it.
      */
-    private function drop(int32 $fd) : void
+    private function arm(Client& $client) : void
     {
-        if (!$this->slots->remove($fd)) {
+        if (!$this->listenTo($client)) {
+            $this->drop($client->id);
+        }
+    }
+
+    /**
+     * Plain close, no answer owed.
+     */
+    private function drop(uint64 $id) : void
+    {
+        if (!$this->slots->has($id)) {
             return;
         }
 
-        http_close($fd);
-        $this->shared->live->sub(1);
+        Slot $gone = $this->slots->take($id);
+
+        $gone->client->close();
     }
 }
 
@@ -1084,7 +1117,7 @@ internal function shorterTick(time::duration $tick, time::duration $interval) : 
 internal function drainReturned(thread::receiver<Back> $back, Inbox $inbox, Shared $shared) : void
 {
     // parked after this reactor's shutdown looked. still has to close
-    closeParked($inbox, $shared);
+    closeParked($inbox);
 
     while (true) {
         thread::poll<Back> $p = $back->try_recv();
@@ -1092,13 +1125,14 @@ internal function drainReturned(thread::receiver<Back> $back, Inbox $inbox, Shar
         match ($p) {
             thread::poll<Back>::item($returned) => {
                 match ($returned) {
-                    Back::kept($parked) => {
-                        http_close($parked->fd);
-                        $shared->live->sub(1);
+                    Back::greet($g) => {
+                        $g->client->close();
                     },
-                    Back::linger($fd) => {
-                        http_close($fd);
-                        $shared->live->sub(1);
+                    Back::kept($parked) => {
+                        $parked->client->close();
+                    },
+                    Back::linger($client) => {
+                        $client->close();
                     },
                     Back::socket($ws) => {
                         // no worker left; onClose still has to run once
@@ -1107,7 +1141,7 @@ internal function drainReturned(thread::receiver<Back> $back, Inbox $inbox, Shar
                     Back::outlet($oc) => {
                         outletAway($oc, $shared);
                     },
-                    Back::rearm($fd) => {
+                    Back::rearm($id) => {
                         // the slot it names was closed with the rest. nothing to rearm
                     },
                     Back::write($o) => {
@@ -1127,51 +1161,26 @@ internal function drainReturned(thread::receiver<Back> $back, Inbox $inbox, Shar
  * Close every connection parked on `$inbox`. Taken under the lock, so
  * it closes once.
  */
-internal function closeParked(Inbox $inbox, Shared $shared) : void
+internal function closeParked(Inbox $inbox) : void
 {
     array<Parked> $parked = $inbox->takeAll();
 
     while (!$parked->empty()) {
-        Parked $p = $parked->pop();
-
-        http_close($p->fd);
-        $shared->live->sub(1);
+        $parked->pop()->client->close();
     }
-}
-
-/**
- * One read onto `$buf`, grown first if nearly full. Count, `RECV_AGAIN`,
- * or the end.
- */
-internal function recvInto(int32 $fd, string& $buf) : isize
-{
-    if ($buf->room() < READ_MIN) {
-        $buf->reserve($buf->size() + READ_CHUNK);
-    }
-
-    usize $room = $buf->room();
-    ptr<uint8> $dst = $buf->spare();
-    isize $got = http_recv_now($fd, $dst, $room);
-
-    if ($got > 0) {
-        $buf->commit($got as usize);
-    }
-
-    return $got;
 }
 
 /**
  * 503 when the server is full. Plain close: lingering would stall
  * everyone else.
  */
-internal function reject(int32 $fd) : void
+internal function reject(tcp::Stream $stream) : void
 {
     Response $r = errorResponse(503, 'Service Unavailable');
 
+    tcp::Link $link = $stream;
+
     $r->headers->set('Retry-After', '1');
-
-    string $bytes = render($r, true);
-
-    http_send_now($fd, $bytes->data(), $bytes->size());
-    http_close($fd);
+    sendNow($link, render($r, true), 0);
+    $link->close();
 }

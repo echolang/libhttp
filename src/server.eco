@@ -1,5 +1,5 @@
 /**
- * Route table, listen socket, reactors, worker pool.
+ * Route table, listener, reactors, worker pool.
  *
  * `#[atomic]` because workers copy the handle. Routes snapshot at
  * `listen`. The first reactor runs on the calling thread; `listen`
@@ -25,44 +25,13 @@ internal function joinAll(array<thread::handle>& $workers) : void
     }
 }
 
-internal function wakeAll(const array<int32>& $fds) : void
+internal function wakeAll(const array<Home>& $homes) : void
 {
-    usize $n = $fds->count();
-    usize $i = 0;
+    foreach ($homes as const &$home) {
+        tcp::Poller $poller = $home->poller;
 
-    while ($i < $n) {
-        http_wake($fds[$i]);
-        $i = $i + 1;
+        $poller->wake();
     }
-}
-
-internal function closeAll(array<int32>& $fds) : void
-{
-    usize $n = $fds->count();
-    usize $i = 0;
-
-    while ($i < $n) {
-        http_close($fds[$i]);
-        $i = $i + 1;
-    }
-
-    $fds->clear();
-}
-
-/**
- * Event sets, which are not sockets: on Windows each is a wepoll handle.
- */
-internal function closeEvents(array<int32>& $evs) : void
-{
-    usize $n = $evs->count();
-    usize $i = 0;
-
-    while ($i < $n) {
-        http_ev_close($evs[$i]);
-        $i = $i + 1;
-    }
-
-    $evs->clear();
 }
 
 /**
@@ -104,31 +73,59 @@ internal function failWith(thread::mutex<Error?> $failed, Error $e) : void
  * One reactor's run. A broken listen stops the others too.
  */
 internal function runReactor(
-    int32 $ev,
-    int32 $listenFd,
-    int32 $wakeRd,
-    int32 $home,
+    tcp::Listener $listener,
+    tcp::Acceptor? $acceptor,
+    int32 $at,
     int32 $batch,
     Limits $limits,
     int32 $maxConns,
     Shared $shared,
     JobQueue $jobs,
     thread::receiver<Back> $back,
-    Inbox $inbox,
-    array<int32> $wakes,
+    array<Home> $homes,
     thread::mutex<Error?> $failed
 ) : void
 {
-    Reactor $reactor = Reactor($ev, $listenFd, $wakeRd, $home, $batch, $limits, $maxConns, $shared, $jobs, $back, $inbox);
+    Reactor $reactor = Reactor($listener, $acceptor, $at, $batch, $limits, $maxConns, $shared, $jobs, $back, $homes[$at]);
     status<Error> $ran = $reactor->run();
 
     if ($ran->failed()) {
         failWith($failed, $ran->failure());
         $shared->stopping->store(true);
-        wakeAll($wakes);
+        wakeAll($homes);
     }
 
     $reactor->shutdown();
+}
+
+/**
+ * The address `$host` and `$port` name. An empty host is every IPv4
+ * address, and a name is looked up for an IPv4 one, as an IPv6 server is
+ * asked for by its address.
+ */
+internal function addressOf(const string& $host, int32 $port) : result<tcp::Address, tcp::Error>
+{
+    if ($host->empty()) {
+        return .ok(tcp::Address(any: $port as uint16));
+    }
+
+    result<tcp::Address, tcp::Error> $numeric = tcp::Address::parse($host, $port as uint16);
+
+    if ($numeric->has_value()) {
+        return $numeric;
+    }
+
+    array<tcp::Address> $all = guard tcp::resolve($host, $port as uint16, .never()) else ($e) {
+        return .error($e);
+    }
+
+    foreach ($all as const &$a) {
+        if ($a->family == tcp::Family::v4) {
+            return .ok($a);
+        }
+    }
+
+    return .error(.invalid("{$host} has no IPv4 address"));
 }
 
 #[atomic]
@@ -146,25 +143,23 @@ public class Server
     private Limits $limits;
     private int32 $connCap;
 
+    // what turns an accepted connection into a TLS one, or none for plain HTTP
+    private tcp::Acceptor? $acceptor;
+
     // how many accepted connections the kernel may hold before a reactor takes them
     private int32 $backlogSize;
-    private int32 $listenFd;
 
-    // one event set and one wake pipe per reactor
-    private array<int32> $evFds;
-    private array<int32> $wakeReads;
-
-    // the wake pipes' write ends, behind a lock so stop() never writes to
-    // an fd release() has closed and the process has handed to someone else
-    private thread::mutex<array<int32>> $wakeWrites;
+    // the way to each reactor of the running listen, empty when there is
+    // none. behind a lock, so a stop() either finds them or is kept
+    private thread::mutex<array<Home>> $homes;
 
     // what the running listen shares with its reactors and workers.
-    // swapped under the wakeWrites lock, which is also where stop() reads it
+    // swapped under the `$homes` lock, which is also where stop() reads it
     private Shared $shared;
     private atomic<int32> $boundPort;
 
     // a stop() that found no listen to wake, kept for the next one to see
-    // read and written under the wakeWrites lock
+    // read and written under the `$homes` lock
     private atomic<bool> $stopAsked;
 
     public constructor()
@@ -183,18 +178,11 @@ public class Server
         $this->limits = Limits();
         $this->connCap = DEFAULT_MAX_CONNECTIONS;
         $this->backlogSize = DEFAULT_BACKLOG;
-        $this->listenFd = -1;
-        $this->evFds = array<int32>();
-        $this->wakeReads = array<int32>();
-        $this->wakeWrites = thread::mutex<array<int32>>(array<int32>());
+        $this->acceptor = null;
+        $this->homes = thread::mutex<array<Home>>(array<Home>());
         $this->shared = Shared();
         $this->boundPort = atomic<int32>(0);
         $this->stopAsked = atomic<bool>(false);
-    }
-
-    destructor()
-    {
-        $this->release();
     }
 
     public function workers(int32 $n) : void
@@ -246,7 +234,19 @@ public class Server
     }
 
     /**
-     * Time to finish the request line and headers. 408 after that.
+     * Serve HTTPS: every connection `listen` accepts goes through
+     * `$acceptor` first, which is what libtls's `tls::Server` is. Nothing
+     * else changes, and `Request::$secure` is true. Plain HTTP beside it is
+     * a second `Server` on another port.
+     */
+    public function secure(tcp::Acceptor $acceptor) : void
+    {
+        $this->acceptor = $acceptor;
+    }
+
+    /**
+     * Time to finish the request line and headers. 408 after that. A TLS
+     * handshake has as long, and is closed without an answer.
      */
     public function headerTimeout(time::duration $d) : void
     {
@@ -284,7 +284,8 @@ public class Server
 
     /**
      * Open connections, idle included. Past it, new ones get 503. Each is
-     * an fd, so this sits under `ulimit -n`.
+     * an fd, so this sits under `ulimit -n`. With `secure`, a connection
+     * past it is closed instead: the 503 would cost a handshake.
      */
     public function maxConnections(int32 $n) : void
     {
@@ -433,14 +434,14 @@ public class Server
      */
     public function stop() : void
     {
-        thread::locked<array<int32>> $wr = $this->wakeWrites->lock();
+        thread::locked<array<Home>> $held = $this->homes->lock();
 
         $this->stopAsked->store(true);
 
-        if (!$wr->value->empty()) {
+        if (!$held->value->empty()) {
             $this->shared->stopping->store(true);
             $this->shared->tunnels->shutAll();
-            wakeAll($wr->value);
+            wakeAll($held->value);
         }
     }
 
@@ -458,24 +459,23 @@ public class Server
             return .error(.tooFewWorkers);
         }
 
-        $name = cstrOf($host);
-        int32 $listenFd = http_listen($name->cstr(), $port, $this->backlogSize);
-
-        if ($listenFd < 0) {
-            return .error(.bind(lastError()));
+        tcp::Address $at = guard addressOf($host, $port) else ($e) {
+            return .error(.bind("{$e}"));
         }
 
-        int32 $bound = http_port($listenFd);
+        tcp::ListenOptions $options = tcp::ListenOptions();
 
-        if ($bound < 0) {
-            http_close($listenFd);
-            return .error(.bind(lastError()));
+        $options->backlog = $this->backlogSize;
+
+        // `::` takes IPv4 clients too. an IPv4 address leaves this unused
+        $options->dualStack = true;
+
+        tcp::Listener $listener = guard tcp::Listener::bind($at, $options) else ($e) {
+            return .error(.bind("{$e}"));
         }
 
+        int32 $bound = $listener->local->port as int32;
         int32 $count = reactorsFor($this->reactorCount, $this->workerCount);
-        array<int32> $evs = array<int32>();
-        array<int32> $rds = array<int32>();
-        array<int32> $wrs = array<int32>();
 
         // one way back to each reactor, unbounded so a worker never blocks on it
         array<Home> $homes = array<Home>();
@@ -483,50 +483,29 @@ public class Server
         int32 $k = 0;
 
         while ($k < $count) {
-            int32 $ev = http_ev_open();
-            int32 $rd = -1;
-            int32 $wr = -1;
-
-            if ($ev < 0 || http_pipe_open(&$rd, &$wr) != 0) {
-                Error $opened = .bind(lastError());
-
-                if ($ev >= 0) {
-                    http_ev_close($ev);
-                }
-
-                closeEvents($evs);
-                closeAll($rds);
-                closeAll($wrs);
-                http_close($listenFd);
-                return .error($opened);
+            tcp::Poller $poller = guard tcp::Poller::open() else ($e) {
+                return .error(.bind("{$e}"));
             }
-
-            $evs[] = $ev;
-            $rds[] = $rd;
-            $wrs[] = $wr;
 
             thread::channel<Back> $returns = thread::channel<Back>();
 
-            $homes[] = Home($returns->tx(), $wr, $ev, Inbox());
+            $homes[] = Home($returns->tx(), $poller, Inbox());
             $backs[] = $returns->rx();
             $k = $k + 1;
         }
 
         Shared $shared = Shared();
 
-        $this->listenFd = $listenFd;
-        $this->evFds = $evs;
-        $this->wakeReads = $rds;
         {
-            thread::locked<array<int32>> $held = $this->wakeWrites->lock();
+            thread::locked<array<Home>> $held = $this->homes->lock();
 
-            $held->value = $wrs;
+            $held->value = $homes;
             $this->shared = $shared;
 
-            // stop() ran before there was a pipe to wake. the reactors see it first thing
+            // stop() ran before there was a reactor to wake. they see it first thing
             if ($this->stopAsked->load()) {
                 $shared->stopping->store(true);
-                wakeAll($wrs);
+                wakeAll($homes);
             }
         }
 
@@ -536,6 +515,7 @@ public class Server
         Router $router = Router(mv $table);
         Limits $limits = $this->limits;
         int32 $maxConns = $this->connCap;
+        tcp::Acceptor? $acceptor = $this->acceptor;
 
         function<Response(Request)> $app = chain($this->layers, function(Request $req) : Response {
             return dispatch($router, $req);
@@ -556,7 +536,7 @@ public class Server
             thread::handle $w = guard $started else ($e) {
                 $jobs->close();
                 joinAll($workers);
-                $this->release();
+                $this->release($listener);
                 return .error(.spawn($e->message()));
             }
 
@@ -578,16 +558,16 @@ public class Server
         $k = 1;
 
         while ($k < $count) {
-            int32 $at = $k;
+            int32 $mine = $k;
             result<thread::handle, thread::error> $spawned = thread::spawn(function() : void {
-                runReactor($evs[$at], $listenFd, $rds[$at], $at, $batch, $limits, $maxConns, $shared, $jobs, $backs[$at], $homes[$at]->inbox, $wrs, $failed);
+                runReactor($listener, $acceptor, $mine, $batch, $limits, $maxConns, $shared, $jobs, $backs[$mine], $homes, $failed);
             });
 
             if ($spawned->failed()) {
                 // reactors already running stop the usual way, and so does the first
                 failWith($failed, .spawn($spawned->failure()->message()));
                 $shared->stopping->store(true);
-                wakeAll($wrs);
+                wakeAll($homes);
                 break;
             }
 
@@ -595,7 +575,7 @@ public class Server
             $k = $k + 1;
         }
 
-        runReactor($evs[0], $listenFd, $rds[0], 0, $batch, $limits, $maxConns, $shared, $jobs, $backs[0], $homes[0]->inbox, $wrs, $failed);
+        runReactor($listener, $acceptor, 0, $batch, $limits, $maxConns, $shared, $jobs, $backs[0], $homes, $failed);
         joinAll($others);
 
         // no reactor sends any more. workers finish what is queued, then return
@@ -618,7 +598,7 @@ public class Server
             $k = $k + 1;
         }
 
-        $this->release();
+        $this->release($listener);
 
         Error? $first = null;
 
@@ -643,19 +623,17 @@ public class Server
         return $this->shared->live->load();
     }
 
-    private function release() : void
+    /**
+     * The end of a listen: no more connections, and a stop() from here on is
+     * the next one's.
+     */
+    private function release(tcp::Listener $listener) : void
     {
-        if ($this->listenFd >= 0) {
-            http_close($this->listenFd);
-            $this->listenFd = -1;
-        }
+        $listener->close();
 
-        closeEvents($this->evFds);
-        closeAll($this->wakeReads);
+        thread::locked<array<Home>> $held = $this->homes->lock();
 
-        thread::locked<array<int32>> $wr = $this->wakeWrites->lock();
-
-        closeAll($wr->value);
+        $held->value = array<Home>();
         $this->stopAsked->store(false);
         $this->boundPort->store(0);
     }

@@ -15,26 +15,12 @@ use std::time;
 namespace http;
 
 /**
- * One request and its connection: the reactor's whole slot, moved.
- * Framer holds the request; leftover bytes are the next one.
- */
-internal struct Visit
-{
-    public int32 $fd;
-
-    // which reactor the connection goes back to after the response
-    public int32 $home;
-    public Slot $slot;
-}
-
-/**
  * A kept connection on its way back to the reactor, ready for the next
  * request.
  */
 internal struct Parked
 {
-    public int32 $fd;
-    public string $peer;
+    public Client $client;
     public string $rest;
     public int32 $served;
 }
@@ -46,7 +32,7 @@ internal struct Parked
  */
 internal struct Outbound
 {
-    public int32 $fd;
+    public Client $client;
     public string $bytes;
     public usize $at;
 
@@ -55,23 +41,29 @@ internal struct Outbound
 
     // linger-close after the last byte, or wait for the next request
     public bool $close;
-
-    // the socket was made non-blocking for this, and turns blocking again after
-    public bool $toggled;
-    public string $peer;
     public string $rest;
     public int32 $served;
 
     // the last time the client took a byte
     public time::instant $since;
 
-    // a file to send after `$bytes`, from `$fileAt` up to `$fileEnd`, with
-    // sendfile: a dup of the worker's handle that this one owns alone and
-    // closes when it ends, so no reference count crosses threads. -1 for a
-    // buffered response
+    // a file to send after `$bytes`, from `$fileAt` up to `$fileEnd`: a dup
+    // of the worker's handle that this one owns alone and closes when it
+    // ends, so no reference count crosses threads. -1 for a buffered
+    // response
     public int32 $src;
     public uint64 $fileAt;
     public uint64 $fileEnd;
+}
+
+/**
+ * A connection whose handshake is not done yet, and since when it has been
+ * at it.
+ */
+internal struct Greeting
+{
+    public Client $client;
+    public time::instant $since;
 }
 
 /**
@@ -80,24 +72,27 @@ internal struct Outbound
  */
 internal enum Back
 {
+    // the handshake needs more from the client
+    case greet(Greeting $g);
+
     case kept(Parked $p);
     case socket(WsConn $ws);
     case outlet(OutletConn $oc);
-    case linger(int32 $fd);
+    case linger(Client $client);
 
     // a response for the reactor to finish writing, then park or linger
     case write(Outbound $o);
 
     // a parked connection whose arm failed after the reactor had adopted it
     // the reactor arms it again, or drops it
-    case rearm(int32 $fd);
+    case rearm(uint64 $id);
 }
 
 /**
  * Kept connections handed back without waking the reactor.
  *
- * The worker arms the fd itself. Only empty-buffer connections come
- * this way; leftover bytes still take the pipe.
+ * The worker arms it itself. Only empty-buffer connections come
+ * this way; leftover bytes still wake the reactor.
  */
 #[atomic]
 internal class Inbox
@@ -132,16 +127,16 @@ internal class Inbox
     }
 
     /**
-     * Take back `$fd`. False if the reactor adopted it first.
+     * Take back `$id`. False if the reactor adopted it first.
      */
-    internal function remove(int32 $fd) : bool
+    internal function remove(uint64 $id) : bool
     {
         thread::locked<array<Parked>> $held = $this->parked->lock();
         usize $n = $held->value->count();
         usize $i = 0;
 
         while ($i < $n) {
-            if ($held->value[$i]->fd == $fd) {
+            if ($held->value[$i]->client->id == $id) {
                 $held->value->remove($i);
                 return true;
             }
@@ -155,11 +150,13 @@ internal class Inbox
 
 internal enum Job
 {
-    case serve(Visit $visit);
+    // the client said something in a handshake. here, not on the reactor:
+    // signing with an RSA key takes a millisecond or more
+    case greet(Greeting $g);
+    case serve(Slot $slot);
 
     // the reactor could not make a request of the bytes: answer, then close
-    // `$home` is the reactor that lingers on the close
-    case fail(int32 $fd, int32 $home, WireError $e);
+    case fail(Client $client, WireError $e);
 
     // something for an open websocket's worker to do: a message, a ping, a close
     case ws(WsConn $ws, WsEvent $event);
@@ -171,9 +168,9 @@ internal enum Job
     // the worker that started it would have
     case flush(Outbound $o);
 
-    // a slow client's file has room again: sendfile it here, where a disk
-    // read may wait, then back to `$home`
-    case write(Outbound $o, int32 $home);
+    // a slow client's file has room again: send it here, where a disk read
+    // may wait, then back to its reactor
+    case write(Outbound $o);
 }
 
 /**
@@ -193,15 +190,12 @@ internal class Shared
     // bytes of slow clients' responses the reactors hold, against OUTBOUND_TOTAL
     public atomic<int64> $outbound;
 
-    // whether MSG_DONTWAIT alone keeps a send from waiting (not darwin)
-    public bool $dontwait;
-
     // connections handed over raw, which stop shuts
     public Tunnels $tunnels;
 
     // resumes in progress, which `shut` waits out: once listen is past its
     // last reactor, a handoff resuming closes instead of parking on a
-    // reactor whose event set is closed or reused. no lock: a resume counts
+    // reactor that is gone. no lock: a resume counts
     // itself before it looks at `$stopping`, so either `shut` sees it
     // counted and waits, or it sees `$stopping`
     public atomic<int64> $resuming;
@@ -212,7 +206,6 @@ internal class Shared
         $this->stopping = atomic<bool>(false);
         $this->sockets = atomic<int64>(0);
         $this->outbound = atomic<int64>(0);
-        $this->dontwait = http_dontwait_sends() != 0;
         $this->tunnels = Tunnels();
         $this->resuming = atomic<int64>(0);
     }
@@ -241,15 +234,13 @@ internal class Shared
 
 /**
  * Where a worker hands a connection back: one reactor's return channel,
- * and the pipe that wakes it.
+ * and its poller, which wakes it and which a worker arms parked
+ * connections on.
  */
 internal struct Home
 {
     public thread::sender<Back> $back;
-    public int32 $wake;
-
-    // the reactor's event set, which a worker arms parked connections on
-    public int32 $ev;
+    public tcp::Poller $poller;
     public Inbox $inbox;
 
     /**
@@ -262,7 +253,7 @@ internal struct Home
             return false;
         }
 
-        http_wake($this->wake);
+        $this->poller->wake();
         return true;
     }
 
@@ -270,44 +261,43 @@ internal struct Home
      * Park a kept connection with nothing buffered, without waking the
      * reactor. Put on the inbox before arming.
      */
-    public function park(mv Parked $p, Shared $shared) : void
+    public function park(mv Parked $p) : void
     {
-        int32 $fd = $p->fd;
+        Client $client = $p->client;
 
         $this->inbox->put(mv $p);
 
-        if (http_ev_arm($this->ev, $fd, 1) == 0) {
+        if ($client->arm($this->poller, .read)) {
             return;
         }
 
         // whoever holds the entry owns the connection, and the one who owns
         // it closes it
-        if ($this->inbox->remove($fd)) {
-            http_close($fd);
-            $shared->live->sub(1);
+        if ($this->inbox->remove($client->id)) {
+            $client->close();
             return;
         }
 
-        $this->hand(Back::rearm($fd));
+        $this->hand(Back::rearm($client->id));
     }
 
     /**
      * Send a kept connection back for its next request: parked without
      * waking the reactor when nothing is buffered, handed over to be
-     * processed when the next request may be in `rest` already.
+     * processed when the next request may be here already, in `rest` or
+     * under the link.
      */
-    public function keep(mv Parked $p, Shared $shared) : void
+    public function keep(mv Parked $p) : void
     {
-        if ($p->rest->empty()) {
-            $this->park(mv $p, $shared);
+        if ($p->rest->empty() && !$p->client->link->buffered()) {
+            $this->park(mv $p);
             return;
         }
 
-        int32 $fd = $p->fd;
+        Client $client = $p->client;
 
         if (!$this->hand(Back::kept($p))) {
-            http_close($fd);
-            $shared->live->sub(1);
+            $client->close();
         }
     }
 }
@@ -315,50 +305,62 @@ internal struct Home
 /**
  * Write one response and linger-close. Parse failures, handshake refusals.
  */
-internal function respond(Conn& $conn, const Response& $res, bool $sendBody, array<Home>& $homes, int32 $home, Shared $shared) : void
+internal function respond(Client $client, const Response& $res, bool $sendBody, array<Home>& $homes, Shared $shared) : void
 {
-    $conn->writeAll(render($res, $sendBody));
-    linger($conn, $homes, $home, $shared);
+    sendAll($client->link, render($res, $sendBody));
+    linger($client, $homes, $shared);
 }
 
 /**
  * Linger-close after the last response so a client still sending reads
  * the answer instead of a reset. Write side shuts here; the reactor
- * drains. Worker never waits.
+ * drains. Worker never waits, but for the one time no reactor is left to
+ * take it (server stopping).
  */
-internal function linger(Conn& $conn, array<Home>& $homes, int32 $home, Shared $shared) : void
+internal function linger(Client $client, array<Home>& $homes, Shared $shared) : void
 {
-    lingerOn($conn->release(), $homes, $home, $shared);
-}
-
-/**
- * `linger` for a bare fd. If no reactor is left (server stopping), the
- * worker lingers itself: the one time it waits on a client.
- */
-internal function lingerOn(int32 $fd, array<Home>& $homes, int32 $home, Shared $shared) : void
-{
-    if ($fd < 0) {
-        $shared->live->sub(1);
-        return;
-    }
-
     if ($shared->stopping->load()) {
-        http_finish($fd);
-        $shared->live->sub(1);
+        $client->finish();
         return;
     }
 
     // the client is gone already. nothing to drain
-    if (http_shut_write($fd) != 0) {
-        http_close($fd);
-        $shared->live->sub(1);
+    if (!shutWrite($client->link)) {
+        $client->close();
         return;
     }
 
-    if (!$homes[$home]->hand(Back::linger($fd))) {
-        // no reactor to take it: linger here, the one time a worker waits
-        http_finish($fd);
-        $shared->live->sub(1);
+    if (!$homes[$client->home]->hand(Back::linger($client))) {
+        $client->finish();
+    }
+}
+
+/**
+ * One step of a handshake: on to the first request once it is done, back to
+ * the reactor to wait for more otherwise. One that fails is closed without
+ * a word of HTTP, which the client could not read.
+ */
+internal function greet(Greeting $g, array<Home>& $homes, Shared $shared) : void
+{
+    Client $client = $g->client;
+
+    bool $done = guard $client->link->tryHandshake() else {
+        $client->close();
+        return;
+    }
+
+    if ($shared->stopping->load()) {
+        $client->close();
+        return;
+    }
+
+    if ($done) {
+        $homes[$client->home]->keep(Parked($client, '', 0));
+        return;
+    }
+
+    if (!$homes[$client->home]->hand(Back::greet($g))) {
+        $client->close();
     }
 }
 
@@ -427,7 +429,7 @@ internal function closes(const Persist& $p) : bool
  * Streamed response: head, then the callback. A length is
  * Content-Length; none over HTTP/1.1 is chunked. HEAD never runs it.
  */
-internal function streamTo(Conn $conn, const Response& $res, bool $head, bool $http11, const Persist& $persist, const Visit& $visit, array<Home>& $homes, Shared $shared) : Sent
+internal function streamTo(const Slot& $slot, const Response& $res, bool $head, bool $http11, const Persist& $persist, array<Home>& $homes, Shared $shared) : Sent
 {
     bool $sendBody = !$head && !bodyless($res->status);
     Length $length = framing($res->length, $sendBody, $http11);
@@ -446,7 +448,9 @@ internal function streamTo(Conn $conn, const Response& $res, bool $head, bool $h
         },
     }
 
-    if (!$conn->writeAll(renderHead($res, $length, $persist))) {
+    tcp::Link $link = $slot->client->link;
+
+    if (!sendAll($link, renderHead($res, $length, $persist))) {
         return .failed;
     }
 
@@ -462,12 +466,12 @@ internal function streamTo(Conn $conn, const Response& $res, bool $head, bool $h
         return .failed;
     }
 
-    // a file is always sized: from the page cache to the socket, no copy through here
+    // a file is always sized: from the page cache to the socket where it can, no copy through here
     io::file? $file = $res->file;
 
     if ($file != null) {
         io::file $f = guard $file;
-        Sent $sent = sendFileBody($conn, $f, $res->fileFrom, $size, $visit, closes($persist), $homes, $shared);
+        Sent $sent = sendFileBody($slot, $f, $res->fileFrom, $size, closes($persist), $homes, $shared);
 
         match ($sent) {
             Sent::unsupported => {
@@ -478,7 +482,7 @@ internal function streamTo(Conn $conn, const Response& $res, bool $head, bool $h
         }
     }
 
-    Writer $w = Writer($conn, $shared, $mode, $size);
+    Writer $w = Writer($link, $shared, $mode, $size);
 
     $fn($w);
 
@@ -489,43 +493,44 @@ internal function streamTo(Conn $conn, const Response& $res, bool $head, bool $h
     return .failed;
 }
 
-internal function serveVisit(const Visit& $visit, array<Home>& $homes, function<Response(Request)> $app, const Limits& $limits, Shared $shared) : void
+internal function serveSlot(const Slot& $slot, array<Home>& $homes, function<Response(Request)> $app, const Limits& $limits, Shared $shared) : void
 {
-    Conn $conn = Conn($visit->fd);
+    Client $client = $slot->client;
 
     // the reactor only hands over a slot whose Framer said ready
-    Request $req = guard $visit->slot->framer->request() else {
-        $shared->live->sub(1);
+    Request $req = guard $slot->framer->request() else {
+        $client->close();
         return;
     }
 
-    $req->peer = $visit->slot->peer;
+    $req->peer = $client->peer;
+    $req->secure = $client->link->secure();
 
     Response $res = $app($req);
 
     if ($res->hands()) {
-        handOver($conn, $visit, $req, $res, $homes, $limits, $shared);
+        handOver($slot, $req, $res, $homes, $limits, $shared);
         return;
     }
 
     if ($res->tunnels()) {
-        tunnel($conn, $visit, $res, $shared);
+        tunnel($slot, $res, $shared);
         return;
     }
 
     if ($res->upgrades()) {
-        upgrade($conn, $visit, $req, $res, $homes, $shared);
+        upgrade($slot, $req, $res, $homes, $shared);
         return;
     }
 
     if ($res->feeds()) {
-        feedOut($conn, $visit, $req, $res, $homes, $shared);
+        feedOut($slot, $req, $res, $homes, $shared);
         return;
     }
 
     bool $head = methodEq($req->method, Method::head);
     bool $http11 = $req->version == 'HTTP/1.1';
-    Persist $persist = persistFor($req, $visit->slot->served, $limits, $shared);
+    Persist $persist = persistFor($req, $slot->served, $limits, $shared);
     Sent $sent = Sent::failed;
 
     if ($res->streamed()) {
@@ -534,9 +539,9 @@ internal function serveVisit(const Visit& $visit, array<Home>& $homes, function<
             $persist = Persist::close;
         }
 
-        $sent = streamTo($conn, $res, $head, $http11, $persist, $visit, $homes, $shared);
+        $sent = streamTo($slot, $res, $head, $http11, $persist, $homes, $shared);
     } else {
-        $sent = sendBuffered($conn, render($res, !$head, $persist), $visit, closes($persist), $homes, $shared);
+        $sent = sendBuffered($slot, render($res, !$head, $persist), closes($persist), $homes, $shared);
     }
 
     match ($sent) {
@@ -547,39 +552,32 @@ internal function serveVisit(const Visit& $visit, array<Home>& $homes, function<
             return;
         },
         else => {
-            // the client is gone, or the body fell short. the conn closes on drop
-            $shared->live->sub(1);
+            // the client is gone, or the body fell short
+            $client->close();
             return;
         },
     }
 
     if (closes($persist)) {
-        linger($conn, $homes, $visit->home, $shared);
+        linger($client, $homes, $shared);
         return;
     }
 
     // told it stays, then the server stopped: no lingering, since a client
     // that heard keep-alive has no reason to hang up and would hold the
-    // stop for the whole drain. what already came (a pipelined request) is
-    // read off first: a close over unread bytes is a reset, which can cost
-    // the client the response it has not read yet
+    // stop for the whole drain
     if ($shared->stopping->load()) {
-        int32 $fd = $conn->release();
-
-        http_shut_write($fd);
-        http_drain_now($fd);
-        http_close($fd);
-        $shared->live->sub(1);
+        $client->closeSent();
         return;
     }
 
-    $homes[$visit->home]->keep(Parked($conn->release(), $visit->slot->peer, $visit->slot->framer->buffer, $visit->slot->served + 1), $shared);
+    $homes[$client->home]->keep(Parked($client, $slot->framer->buffer, $slot->served + 1));
 }
 
 /**
  * How a response went: all out, handed to the reactor to finish, or cut
  * short (the client went away, a file shrank, the server is stopping). A
- * file can also not go at all because there is no sendfile here.
+ * file can also not go at all because the system cannot send it.
  */
 internal enum Sent
 {
@@ -591,34 +589,28 @@ internal enum Sent
 
 /**
  * Hand a slow client's response to its reactor to finish. With no reactor
- * left to take it, the send dropped its copy and the fd is closed here.
+ * left to take it, it is given up on.
  */
-internal function handWrite(Outbound $o, array<Home>& $homes, int32 $home, Shared $shared) : Sent
+internal function handWrite(Outbound $o, array<Home>& $homes, Shared $shared) : Sent
 {
-    int32 $fd = $o->fd;
-    int32 $src = $o->src;
-    int64 $charged = $o->charged;
-
-    if (!$homes[$home]->hand(Back::write(mv $o))) {
-        closeSource($src);
-        http_close($fd);
-        $shared->outbound->sub($charged);
-        $shared->live->sub(1);
+    if (!$homes[$o->client->home]->hand(Back::write($o))) {
+        abandon($o, $shared);
     }
 
     return .handed;
 }
 
 /**
- * Give up on a response the client will not get whole: the socket and the
- * file closed, and nothing of it counted any more.
+ * Give up on a response the client will not get whole: the connection and
+ * the file closed, and nothing of it counted any more.
  */
 internal function abandon(const Outbound& $o, Shared $shared) : void
 {
+    Client $client = $o->client;
+
     closeSource($o->src);
-    http_close($o->fd);
     $shared->outbound->sub($o->charged);
-    $shared->live->sub(1);
+    $client->close();
 }
 
 /**
@@ -632,64 +624,59 @@ internal function closeSource(int32 $src) : void
 }
 
 /**
- * Write a rendered response without waiting on a slow client. What the
- * socket takes now goes now; a client that frees no room within
- * SEND_GRACE_MS gets the rest from the reactor, and this worker goes back
- * to the pool. Past OUTBOUND_CAP the worker first writes down to the cap
- * itself, blocking as it always did, and it writes the whole of it when
- * the server is stopping or the reactors already hold OUTBOUND_TOTAL.
- * Where only O_NONBLOCK keeps a send from waiting, a response under
- * SEND_TRY_MIN is written blocking, as before.
+ * Whether a full client made room within SEND_GRACE_MS, as one reading at
+ * speed does.
  */
-internal function sendBuffered(Conn& $conn, string $bytes, const Visit& $visit, bool $close, array<Home>& $homes, Shared $shared) : Sent
+internal function graced(tcp::Link& $link) : bool
 {
-    int32 $fd = $conn->fd();
+    return roomFor($link, tcp::Deadline(ms: SEND_GRACE_MS));
+}
+
+/**
+ * Write a rendered response without waiting on a slow client. What it
+ * takes now goes now; a client that frees no room within SEND_GRACE_MS
+ * gets the rest from the reactor, and this worker goes back to the pool.
+ * Past OUTBOUND_CAP the worker first writes down to the cap itself,
+ * waiting, and it writes the whole of it when the server is stopping or
+ * the reactors already hold OUTBOUND_TOTAL.
+ */
+internal function sendBuffered(const Slot& $slot, string $bytes, bool $close, array<Home>& $homes, Shared $shared) : Sent
+{
+    tcp::Link $link = $slot->client->link;
     usize $n = $bytes->size();
-    bool $toggle = !$shared->dontwait;
-
-    if ($toggle && $n < SEND_TRY_MIN) {
-        if (sendAll($fd, $bytes)) {
-            return .done;
-        }
-
-        return .failed;
-    }
-
     usize $at = 0;
     int64 $charge = 0;
 
     while (true) {
-        if ($toggle && http_set_blocking($fd, 0) != 0) {
-            return .failed;
-        }
-
         // a wait said there was room and the send still took nothing: full
         // after all. Winsock can say so; stop asking instead of spinning
         bool $waited = false;
 
         while (true) {
-            isize $got = sendNow($fd, $bytes, $at);
+            isize $got = sendNow($link, $bytes, $at);
 
             if ($got < 0) {
                 return .failed;
             }
 
-            if ($waited && ($got as usize) == $at) {
-                break;
-            }
+            bool $stuck = $waited && ($got as usize) == $at;
 
             $at = $got as usize;
 
             if ($at >= $n) {
-                if ($toggle && http_set_blocking($fd, 1) != 0) {
-                    return .failed;
+                match (flushNow($link)) {
+                    Flushed::out => {
+                        return .done;
+                    },
+                    Flushed::failed => {
+                        return .failed;
+                    },
+                    Flushed::full => {
+                    },
                 }
-
-                return .done;
             }
 
-            // full. a client reading at speed has room again within the grace
-            if (http_wait($fd, 2, SEND_GRACE_MS) != 1) {
+            if ($stuck || !graced($link)) {
                 break;
             }
 
@@ -709,55 +696,42 @@ internal function sendBuffered(Conn& $conn, string $bytes, const Visit& $visit, 
             $shared->outbound->sub($charge);
         }
 
-        // the worker writes it, or the part over the cap, blocking as before
-        usize $to = $n;
+        // the worker writes it, or the part over the cap, waiting
+        if ($n - $at <= OUTBOUND_CAP || $stopping) {
+            if (sendAll($link, $bytes, $at)) {
+                return .done;
+            }
 
-        if ($n - $at > OUTBOUND_CAP && !$stopping) {
-            $to = $n - OUTBOUND_CAP;
-        }
-
-        if ($toggle && http_set_blocking($fd, 1) != 0) {
             return .failed;
         }
 
-        if (!sendRange($fd, $bytes, $at, $to)) {
+        isize $reached = sendRange($link, $bytes, $at, $n - OUTBOUND_CAP);
+
+        if ($reached < 0) {
             return .failed;
         }
 
-        if ($to == $n) {
-            return .done;
-        }
+        $at = $reached as usize;
 
         // down to the cap: the rest may go to the reactor after all
-        $at = $to;
     }
 
-    Outbound $o = Outbound($conn->release(), mv $bytes, $at, $charge, $close, $toggle, $visit->slot->peer, $visit->slot->framer->buffer, $visit->slot->served + 1, time::instant::now(), -1, 0, 0);
+    Outbound $o = Outbound($slot->client, mv $bytes, $at, $charge, $close, $slot->framer->buffer, $slot->served + 1, time::instant::now(), -1, 0, 0);
 
-    return handWrite(mv $o, $homes, $visit->home, $shared);
+    return handWrite(mv $o, $homes, $shared);
 }
 
 /**
- * A file body, its head already written. Small files go blocking with
- * sendfile, as any write on a worker. From SEND_TRY_MIN up the socket is
- * made non-blocking: what it takes now goes now, and a client that frees
- * no room within SEND_GRACE_MS is handed to the reactor with a dup of the
- * file and the offset, while this worker goes back to the pool. The
- * reactor waits for room, and a worker sends each time there is some.
+ * A file body, its head already written. What the client takes now goes
+ * now; one that frees no room within SEND_GRACE_MS is handed to the
+ * reactor with a dup of the file and the offset, while this worker goes
+ * back to the pool. The reactor waits for room, and a worker sends each
+ * time there is some.
  */
-internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, uint64 $size, const Visit& $visit, bool $close, array<Home>& $homes, Shared $shared) : Sent
+internal function sendFileBody(const Slot& $slot, const io::file& $f, uint64 $from, uint64 $size, bool $close, array<Home>& $homes, Shared $shared) : Sent
 {
-    int32 $fd = $conn->fd();
+    tcp::Link $link = $slot->client->link;
     uint64 $end = $from + $size;
-
-    if ($size < (SEND_TRY_MIN as uint64)) {
-        return sendFileTo($fd, $f, $from, $size, $shared);
-    }
-
-    if (http_set_blocking($fd, 0) != 0) {
-        return .failed;
-    }
-
     uint64 $at = $from;
 
     // as in sendBuffered: room a wait reported that the send did not find
@@ -766,14 +740,14 @@ internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, ui
 
     while (true) {
         uint64 $before = $at;
-        FileRun $run = sendFileRun($fd, $f->fd(), $at, $end, $shared);
+        FileRun $run = sendFileRun($link, $f->fd(), $at, $end, $shared);
 
         match ($run) {
             FileRun::done => {
-                return blockingAgain($fd, .done);
+                return .done;
             },
             FileRun::unsupported => {
-                return blockingAgain($fd, .unsupported);
+                return .unsupported;
             },
             FileRun::failed => {
                 return .failed;
@@ -782,8 +756,7 @@ internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, ui
             },
         }
 
-        // full. a client reading at speed has room again within the grace
-        if (!($waited && $at == $before) && http_wait($fd, 2, SEND_GRACE_MS) == 1) {
+        if (!($waited && $at == $before) && graced($link)) {
             $waited = true;
             continue;
         }
@@ -791,47 +764,31 @@ internal function sendFileBody(Conn& $conn, const io::file& $f, uint64 $from, ui
         int32 $src = http_dup($f->fd());
 
         if ($src < 0) {
-            // no fd to spare for the reactor: finish it here, blocking, as a small file
-            if (http_set_blocking($fd, 1) != 0) {
+            // no fd to spare for the reactor: finish it here, waiting
+            if (!roomFor($link, sendDeadline())) {
                 return .failed;
             }
 
-            return match (sendFileRun($fd, $f->fd(), $at, $end, $shared)) {
-                FileRun::done => .done,
-                else => .failed,
-            };
+            continue;
         }
 
-        Outbound $o = Outbound($conn->release(), '', 0, 0, $close, true, $visit->slot->peer, $visit->slot->framer->buffer, $visit->slot->served + 1, time::instant::now(), $src, $at, $end);
+        Outbound $o = Outbound($slot->client, '', 0, 0, $close, $slot->framer->buffer, $slot->served + 1, time::instant::now(), $src, $at, $end);
 
-        return handWrite(mv $o, $homes, $visit->home, $shared);
+        return handWrite(mv $o, $homes, $shared);
     }
 }
 
 /**
- * `$sent`, once the socket is blocking again for the next worker to have
- * it; failed when it cannot be made so.
+ * A slow client's file, which its reactor saw room for: send what it takes
+ * now, then back to the reactor, which waits for room again or finishes
+ * the connection once the file is out. Here and not on the reactor because
+ * a page-cache miss waits on the disk, and a reactor waiting stalls every
+ * connection it has.
  */
-internal function blockingAgain(int32 $fd, Sent $sent) : Sent
-{
-    if (http_set_blocking($fd, 1) != 0) {
-        return .failed;
-    }
-
-    return $sent;
-}
-
-/**
- * A slow client's file, which its reactor saw room for: sendfile what the
- * socket takes now, then back to the reactor, which waits for room again
- * or finishes the connection once the file is out. Here and not on the
- * reactor because a page-cache miss waits on the disk, and a reactor
- * waiting stalls every connection it has.
- */
-internal function writeFile(Outbound $o, int32 $home, array<Home>& $homes, Shared $shared) : void
+internal function writeFile(Outbound $o, array<Home>& $homes, Shared $shared) : void
 {
     uint64 $from = $o->fileAt;
-    FileRun $run = sendFileRun($o->fd, $o->src, $o->fileAt, $o->fileEnd, $shared);
+    FileRun $run = sendFileRun($o->client->link, $o->src, $o->fileAt, $o->fileEnd, $shared);
 
     if ($o->fileAt > $from) {
         $o->since = time::instant::now();
@@ -843,8 +800,8 @@ internal function writeFile(Outbound $o, int32 $home, array<Home>& $homes, Share
             return;
         },
         FileRun::unsupported => {
-            // sendfile gave up with nothing this call; the body already
-            // started on the worker, so copy is not an option
+            // the body already started on the worker, so a copy from the
+            // start is not an option
             abandon($o, $shared);
             return;
         },
@@ -852,37 +809,32 @@ internal function writeFile(Outbound $o, int32 $home, array<Home>& $homes, Share
         },
     }
 
-    handWrite(mv $o, $homes, $home, $shared);
+    handWrite(mv $o, $homes, $shared);
 }
 
 /**
- * Finish a half-written response here, blocking, then close it the way a
+ * Finish a half-written response here, waiting, then close it the way a
  * stopping server does. For a reactor that is stopping, and for what is
  * handed back after the reactors are gone.
  */
 internal function flushOutbound(const Outbound& $o, Shared $shared) : void
 {
-    $shared->outbound->sub($o->charged);
-
     // a stopping server cuts a file short, as Writer::open() tells the read loop
     if ($o->src >= 0) {
-        closeSource($o->src);
-        http_close($o->fd);
-        $shared->live->sub(1);
+        abandon($o, $shared);
         return;
     }
 
-    if ($o->toggled) {
-        http_set_blocking($o->fd, 1);
-    }
+    Client $client = $o->client;
+    tcp::Link $link = $client->link;
 
-    if (sendRange($o->fd, $o->bytes, $o->at, $o->bytes->size())) {
-        http_finish($o->fd);
+    $shared->outbound->sub($o->charged);
+
+    if (sendAll($link, $o->bytes, $o->at)) {
+        $client->finish();
     } else {
-        http_close($o->fd);
+        $client->close();
     }
-
-    $shared->live->sub(1);
 }
 
 internal function workerLoop(JobQueue $jobs, array<Home> $homes, function<Response(Request)> $app, Limits $limits, Shared $shared) : void
@@ -893,13 +845,14 @@ internal function workerLoop(JobQueue $jobs, array<Home> $homes, function<Respon
         }
 
         match ($job) {
-            Job::serve($visit) => {
-                serveVisit($visit, $homes, $app, $limits, $shared);
+            Job::greet($g) => {
+                greet($g, $homes, $shared);
             },
-            Job::fail($fd, $home, $e) => {
-                Conn $conn = Conn($fd);
-
-                respond($conn, errorResponse($e->status(), $e->body()), true, $homes, $home, $shared);
+            Job::serve($slot) => {
+                serveSlot($slot, $homes, $app, $limits, $shared);
+            },
+            Job::fail($client, $e) => {
+                respond($client, errorResponse($e->status(), $e->body()), true, $homes, $shared);
             },
             Job::ws($ws, $event) => {
                 serveSocket($ws, $event, $homes, $shared);
@@ -910,8 +863,8 @@ internal function workerLoop(JobQueue $jobs, array<Home> $homes, function<Respon
             Job::flush($o) => {
                 flushOutbound($o, $shared);
             },
-            Job::write($o, $home) => {
-                writeFile($o, $home, $homes, $shared);
+            Job::write($o) => {
+                writeFile($o, $homes, $shared);
             },
         }
     }
@@ -921,17 +874,18 @@ internal function workerLoop(JobQueue $jobs, array<Home> $homes, function<Respon
  * Websocket response: 101, `onOpen`, socket to the reactor. A bad
  * upgrade gets 426 or 400, no hook.
  */
-internal function upgrade(Conn $conn, const Visit& $visit, const Request& $asked, const Response& $res, array<Home>& $homes, Shared $shared) : void
+internal function upgrade(const Slot& $slot, const Request& $asked, const Response& $res, array<Home>& $homes, Shared $shared) : void
 {
+    Client $client = $slot->client;
     Request $req = $res->origin ?? $asked;
     result<string, UpgradeError> $checked = upgradeKey($req);
 
     string $key = guard $checked else ($e) {
-        respond($conn, refusal($e), !methodEq($req->method, Method::head), $homes, $visit->home, $shared);
+        respond($client, refusal($e), !methodEq($req->method, Method::head), $homes, $shared);
         return;
     }
 
-    // serveVisit only calls this for a response that upgrades
+    // serveSlot only calls this for a response that upgrades
     Upgrade $to = guard $res->upgrade;
     Channel $channel = $to->channel;
     string $protocol = '';
@@ -941,14 +895,13 @@ internal function upgrade(Conn $conn, const Visit& $visit, const Request& $asked
         $protocol = $to->protocol;
     }
 
-    if (!$conn->writeAll(renderHead(switching($res, $key, $protocol), Length::none, Persist::upgrade))) {
-        $shared->live->sub(1);
+    if (!sendAll($client->link, renderHead(switching($res, $key, $protocol), Length::none, Persist::upgrade))) {
+        $client->close();
         return;
     }
 
-    int32 $fd = $conn->release();
-    Socket $socket = Socket($fd, $req, $protocol, $shared);
-    WsConn $ws = WsConn($fd, $visit->home, $socket, $channel, Reader(true, $visit->slot->framer->buffer), time::instant::now(), false, null);
+    Socket $socket = Socket($client->link, $req, $protocol, $shared);
+    WsConn $ws = WsConn($client, $socket, $channel, Reader(true, $slot->framer->buffer), time::instant::now(), false, null);
 
     $channel->runOpen($socket);
     park($ws, $homes, $shared);
@@ -1011,7 +964,7 @@ internal function park(WsConn $ws, array<Home>& $homes, Shared $shared) : void
     }
 
     // the failed send dropped its copy. this one still owns the socket
-    if (!$homes[$ws->home]->hand(Back::socket($ws))) {
+    if (!$homes[$ws->client->home]->hand(Back::socket($ws))) {
         end($ws, Close(CLOSE_ABNORMAL, '', false), $shared);
     }
 }
@@ -1030,7 +983,8 @@ internal function goAway(WsConn $ws, Shared $shared) : void
  */
 internal function finishClose(WsConn $ws, Close $c, array<Home>& $homes, Shared $shared) : void
 {
-    lingerOn($ws->socket->take(), $homes, $ws->home, $shared);
+    $ws->socket->take();
+    linger($ws->client, $homes, $shared);
     $ws->channel->runClose($ws->socket, $c);
 }
 
@@ -1039,7 +993,7 @@ internal function finishClose(WsConn $ws, Close $c, array<Home>& $homes, Shared 
  */
 internal function end(WsConn $ws, Close $c, Shared $shared) : void
 {
-    $ws->socket->release();
-    $shared->live->sub(1);
+    $ws->socket->take();
+    $ws->client->finish();
     $ws->channel->runClose($ws->socket, $c);
 }

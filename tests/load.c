@@ -62,7 +62,7 @@ int http_bench_dial(int port, int bytes)
         return -1;
     }
 
-    if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&bytes, sizeof bytes) != 0) {
+    if (bytes > 0 && setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&bytes, sizeof bytes) != 0) {
         closesocket(s);
         return -1;
     }
@@ -78,6 +78,22 @@ int http_bench_dial(int port, int bytes)
     }
 
     return (int)s;
+}
+
+/* the load clients' own send and receive, so they cost the same whatever the server is built on */
+int64_t http_bench_send(int fd, const void *buf, int64_t n)
+{
+    return send((SOCKET)(uintptr_t)(unsigned int)fd, (const char *)buf, (int)n, 0);
+}
+
+int64_t http_bench_recv(int fd, void *buf, int64_t n)
+{
+    return recv((SOCKET)(uintptr_t)(unsigned int)fd, (char *)buf, (int)n, 0);
+}
+
+void http_bench_close(int fd)
+{
+    closesocket((SOCKET)(uintptr_t)(unsigned int)fd);
 }
 
 #else
@@ -145,7 +161,7 @@ int64_t http_bench_rss_kb(void)
  * A blocking loopback connection with a receive buffer of `bytes`, set
  * before the connect so the window it offers is small from the start: a
  * slow reader the kernel cannot take a whole big response off the server
- * for. The fd, or -1.
+ * for. 0 leaves the buffer as it is. The fd, or -1.
  */
 int http_bench_dial(int port, int bytes)
 {
@@ -164,7 +180,7 @@ int http_bench_dial(int port, int bytes)
     }
 #endif
 
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes) != 0) {
+    if (bytes > 0 && setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes) != 0) {
         close(fd);
         return -1;
     }
@@ -180,6 +196,26 @@ int http_bench_dial(int port, int bytes)
     }
 
     return fd;
+}
+
+/* the load clients' own send and receive, so they cost the same whatever the server is built on */
+int64_t http_bench_send(int fd, const void *buf, int64_t n)
+{
+#ifdef MSG_NOSIGNAL
+    return send(fd, buf, (size_t)n, MSG_NOSIGNAL);
+#else
+    return send(fd, buf, (size_t)n, 0);
+#endif
+}
+
+int64_t http_bench_recv(int fd, void *buf, int64_t n)
+{
+    return recv(fd, buf, (size_t)n, 0);
+}
+
+void http_bench_close(int fd)
+{
+    close(fd);
 }
 
 #endif

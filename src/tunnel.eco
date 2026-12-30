@@ -5,13 +5,11 @@
  *
  * The callback runs on a thread of its own, so the worker goes back to
  * the pool at once. One thread may read while another writes. Only the
- * server closes the fd, once the callback has returned: `close` shuts
- * both directions, which wakes a blocked read or write without letting
- * the number go to another connection while it is still in use.
+ * server lets go of it, once the callback has returned. `close` wakes a
+ * read or write blocked on another thread.
  */
 
 use std::thread;
-use std::time;
 
 namespace http;
 
@@ -48,7 +46,7 @@ public enum TunnelError
 #[atomic]
 public class RawConn
 {
-    private int32 $fd;
+    private tcp::Link $link;
 
     // what the reactor read past the request head, handed out by the first reads
     private string $early;
@@ -59,20 +57,12 @@ public class RawConn
      */
     public const string $peer;
 
-    internal constructor(int32 $fd, const string& $early, const string& $peer)
+    internal constructor(tcp::Link $link, const string& $early, const string& $peer)
     {
-        $this->fd = $fd;
+        $this->link = $link;
         $this->early = $early;
         $this->shut = atomic<bool>(false);
         $this->peer = $peer;
-
-        // darwin and Windows have no send that does not wait on a blocking
-        // socket, and each one could wait out the 10 s send timeout past
-        // `write`'s deadline. The fd never goes back to HTTP, so it stays
-        // non-blocking; `read` waits on its own either way
-        if (http_dontwait_sends() == 0) {
-            http_set_blocking($fd, 0);
-        }
     }
 
     /**
@@ -82,8 +72,6 @@ public class RawConn
      */
     public function read(string& $into, usize $most, int64 $ms) : result<usize?, TunnelError>
     {
-        usize? $none = null;
-
         if ($this->shut->load()) {
             return .error(.closed);
         }
@@ -103,41 +91,17 @@ public class RawConn
             return .ok($took);
         }
 
-        int32 $ready = http_wait($this->fd, 1, clampMs($ms));
-
-        if ($ready == 0) {
-            return .ok($none);
-        }
-
-        if ($ready < 0) {
-            return .error($this->failure());
-        }
-
-        if ($into->room() < $most) {
-            $into->reserve($into->size() + $most);
-        }
-
-        isize $got = http_recv_now($this->fd, $into->spare(), $most);
-
-        if ($got == RECV_AGAIN) {
-            return .ok($none);
-        }
-
-        if ($got == 0) {
+        usize? $read = guard $this->link->read($into, $most, tcp::Deadline(ms: $ms)) else ($e) {
             if ($this->shut->load()) {
                 return .error(.closed);
             }
 
-            return .error(.eof);
+            if ($e->name() == 'eof') {
+                return .error(.eof);
+            }
+
+            return .error(.broken);
         }
-
-        if ($got < 0) {
-            return .error($this->failure());
-        }
-
-        $into->commit($got as usize);
-
-        usize? $read = $got as usize;
 
         return .ok($read);
     }
@@ -149,35 +113,7 @@ public class RawConn
      */
     public function write(const string& $bytes, int64 $ms) : bool
     {
-        time::instant $start = time::instant::now();
-        usize $off = 0;
-        usize $n = $bytes->size();
-        $p = $bytes->data();
-
-        while ($off < $n) {
-            if ($this->shut->load()) {
-                return false;
-            }
-
-            isize $put = http_send_now($this->fd, $p:$ + $off, $n - $off);
-
-            if ($put > 0) {
-                $off = $off + ($put as usize);
-                continue;
-            }
-
-            if ($put != RECV_AGAIN) {
-                return false;
-            }
-
-            int64 $left = $ms - ($start->elapsed()->as_millis() as int64);
-
-            if ($left <= 0 || http_wait($this->fd, 2, clampMs($left)) <= 0) {
-                return false;
-            }
-        }
-
-        return true;
+        return !$this->shut->load() && $this->link->write($bytes, tcp::Deadline(ms: $ms))->has_value();
     }
 
     /**
@@ -186,44 +122,22 @@ public class RawConn
      */
     public function shutdownWrite() : void
     {
-        http_shut_write($this->fd);
+        shutWrite($this->link);
     }
 
     /**
      * End the tunnel both ways. A read or write blocked on another
-     * thread wakes and fails. The fd itself closes when the callback has
-     * returned.
+     * thread wakes and fails.
      */
     public function close() : void
     {
         $this->shut->store(true);
-        http_shut_both($this->fd);
+        $this->link->close();
     }
 
     public const function closed() : bool
     {
         return $this->shut->load();
-    }
-
-    /**
-     * Why a read failed: this side's close, or the connection's own error.
-     */
-    private const function failure() : TunnelError
-    {
-        if ($this->shut->load()) {
-            return .closed;
-        }
-
-        return .broken;
-    }
-
-    /**
-     * The fd, closed: after the callback, once nothing uses it.
-     */
-    internal function finish() : void
-    {
-        $this->shut->store(true);
-        http_close($this->fd);
     }
 }
 
@@ -297,42 +211,27 @@ internal class Tunnels
 }
 
 /**
- * A wait in whole milliseconds for C: never negative, never past int32.
- */
-internal function clampMs(int64 $ms) : int32
-{
-    if ($ms <= 0) {
-        return 0;
-    }
-
-    if ($ms > 2147483647) {
-        return 2147483647;
-    }
-
-    return $ms as int32;
-}
-
-/**
  * A tunnel response: hand the connection to the callback on a thread
  * of its own and go back to the pool. The callback always runs exactly
  * once; when the server is stopping, or no thread can be had, it runs
  * here with the tunnel closed already, so whatever it holds is let go
  * by the same code.
  */
-internal function tunnel(Conn $conn, const Visit& $visit, const Response& $res, Shared $shared) : void
+internal function tunnel(const Slot& $slot, const Response& $res, Shared $shared) : void
 {
-    // serveVisit only calls this for a response that tunnels
+    // serveSlot only calls this for a response that tunnels
     function<void(RawConn)> $fn = guard $res->tunnel;
 
-    RawConn $raw = RawConn($conn->release(), $visit->slot->framer->buffer, $visit->slot->peer);
+    Client $client = $slot->client;
+    RawConn $raw = RawConn($client->link, $slot->framer->buffer, $client->peer);
     Tunnels $tunnels = $shared->tunnels;
     int64 $id = $tunnels->add($raw, $shared);
 
     if ($id >= 0) {
         result<thread::handle, thread::error> $started = thread::spawn(function() : void {
             $fn($raw);
-            $raw->finish();
-            $shared->live->sub(1);
+            $raw->close();
+            $client->close();
             $tunnels->remove($id);
         });
 
@@ -348,6 +247,5 @@ internal function tunnel(Conn $conn, const Visit& $visit, const Response& $res, 
 
     $raw->close();
     $fn($raw);
-    $raw->finish();
-    $shared->live->sub(1);
+    $client->close();
 }

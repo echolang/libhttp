@@ -1,7 +1,6 @@
 /**
- * The event set's listen and write interest, and buffered responses a
- * slow client takes: finished by the reactor, not the worker that
- * rendered them.
+ * Buffered responses a slow client takes: finished by the reactor, not
+ * the worker that rendered them.
  */
 
 use std::thread;
@@ -12,6 +11,9 @@ internal extern {
     function http_bench_cpu_us() : int64;
     function http_bench_rss_kb() : int64;
     function http_bench_dial(int32 $port, int32 $bytes) : int32;
+    function http_bench_send(int32 $fd, ptr<const uint8> $buf, int64 $n) : int64;
+    function http_bench_recv(int32 $fd, ptr<uint8> $buf, int64 $n) : int64;
+    function http_bench_close(int32 $fd) : void;
 }
 
 /**
@@ -23,7 +25,19 @@ internal function narrowClient(int32 $port) : http::Conn
     int32 $fd = http_bench_dial($port, 8192);
 
     assert($fd >= 0, 'dialed');
-    return http::Conn($fd);
+    return connOn($fd);
+}
+
+/**
+ * A client on a socket C connected.
+ */
+internal function connOn(int32 $fd) : http::Conn
+{
+    tcp::Stream $s = guard tcp::Stream::adopt(fd: $fd as int64) else ($e) {
+        die("adopt: {$e}");
+    }
+
+    return http::Conn(http::clientLink($s));
 }
 
 /**
@@ -70,70 +84,6 @@ internal function answeredWithin(int32 $port, int32 $ms) : bool
     string $got = exchange($port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
 
     return $got->ends('hi') && $start->elapsed() < time::duration::millis($ms as int64);
-}
-
-#[group: "outbound"]
-test listen_interest_arms_twice_and_reports_a_connection {
-    string $host = '127.0.0.1';
-    int32 $ev = http::http_ev_open();
-    int32 $fd = http::http_listen($host->cstr(), 0, 16);
-    int32 $port = http::http_port($fd);
-    int32 $first = http::http_ev_listen($ev, $fd);
-    int32 $again = http::http_ev_listen($ev, $fd);
-    http::Conn $c = dialOrDie($port);
-    array<int32> $ready = arr::room<int32>(4);
-    ptr<int32> $fds = $ready->spare();
-    int32 $n = http::http_ev_wait($ev, $fds, 4, 1000);
-    bool $listenReady = $n == 1 && $fds:$[0] == $fd;
-
-    // dropped while out of descriptors, then armed again
-    int32 $dropped = http::http_ev_drop($ev, $fd);
-    int32 $rearmed = http::http_ev_listen($ev, $fd);
-    int32 $still = http::http_ev_wait($ev, $fds, 4, 1000);
-
-    http::http_close($fd);
-    http::http_ev_close($ev);
-
-    assert($first == 0 && $again == 0, 'arming the listen socket twice is fine');
-    assert($listenReady, 'a waiting connection makes it ready');
-    assert($dropped == 0 && $rearmed == 0 && $still == 1, 'level-triggered again after a drop');
-}
-
-#[group: "outbound"]
-test write_interest_reports_room_once {
-    string $host = '127.0.0.1';
-    int32 $ev = http::http_ev_open();
-    int32 $lfd = http::http_listen($host->cstr(), 0, 16);
-    int32 $port = http::http_port($lfd);
-    http::Conn $c = dialOrDie($port);
-    string $peer = '';
-
-    $peer->reserve(64);
-
-    ptr<uint8> $dst = $peer->spare();
-
-    // the connect returned; the server side may still be on its way to the queue
-    int32 $waiting = http::http_wait($lfd, 1, 1000);
-    int32 $fd = http::http_accept_one($lfd, $dst, 64);
-    int32 $armed = http::http_ev_arm_write($ev, $fd);
-    array<int32> $ready = arr::room<int32>(4);
-    ptr<int32> $fds = $ready->spare();
-    int32 $n = http::http_ev_wait($ev, $fds, 4, 1000);
-    bool $writable = $n == 1 && $fds:$[0] == $fd;
-
-    // oneshot: nothing more until armed again
-    int32 $after = http::http_ev_wait($ev, $fds, 4, 50);
-    int32 $rearmed = http::http_ev_arm_write($ev, $fd);
-    int32 $again = http::http_ev_wait($ev, $fds, 4, 1000);
-
-    http::http_close($fd);
-    http::http_close($lfd);
-    http::http_ev_close($ev);
-
-    assert($waiting == 1 && $fd >= 0 && $armed == 0, 'accepted and armed for writing');
-    assert($writable, 'an empty send buffer has room');
-    assert($after == 0, 'reported once');
-    assert($rearmed == 0 && $again == 1, 'and again once armed again');
 }
 
 #[group: "outbound"]
@@ -389,4 +339,67 @@ test stop_cuts_a_slow_file_short {
     assert($took < time::duration::secs(3), 'stop does not wait on the slow reader');
     assert($got->size() < $content->size(), 'the body was cut short, as a stopping stream is');
     assert($app->live() == 0, 'nothing left counted');
+}
+
+/**
+ * A connection whose every wait says there is room and whose every send
+ * finds none, which Winsock can do. The queue tests' connection to nobody
+ * too.
+ */
+#[atomic]
+internal class LyingLink : tcp::Link
+{
+    public atomic<int32> $asked = atomic<int32>(0);
+
+    public function read(string& $into, usize $most, tcp::Deadline $by) : result<usize?, tcp::Error> { return .error(.eof); }
+    public function tryRead(string& $into, usize $most) : result<usize?, tcp::Error> { return .error(.eof); }
+    public function write(const string& $bytes, tcp::Deadline $by) : status<tcp::Error> { return .error(.closed); }
+    public function write(const string& $head, const string& $body, tcp::Deadline $by) : status<tcp::Error> { return .error(.closed); }
+    public function tryWrite(const string& $bytes, usize $from) : result<usize?, tcp::Error>
+    {
+        usize? $none = null;
+
+        $this->asked->add(1);
+        return .ok($none);
+    }
+    public function tryFlush() : result<bool, tcp::Error>
+    {
+        $this->asked->add(1);
+        return .ok(false);
+    }
+    public function trySendFile(int32 $file, uint64 $offset, uint64 $count) : result<usize?, tcp::Error> { return .error(.closed); }
+    public function tryHandshake() : result<bool, tcp::Error> { return .ok(true); }
+    public const function buffered() : bool { return false; }
+    public function wait(tcp::Interest $want, tcp::Deadline $by) : result<bool, tcp::Error> { return .ok(true); }
+    public function shutdown(tcp::Direction $which) : status<tcp::Error> { return .error(.closed); }
+    public function finish(tcp::Deadline $by) : status<tcp::Error> { return .error(.closed); }
+    public function close() : void { }
+    public const function closed() : bool { return false; }
+    public const function remote() : tcp::Address { return tcp::Address(loopback: 1); }
+    public const function secure() : bool { return false; }
+    public const function handle() : int64 { return -1; }
+    public const function needs(tcp::Interest? $want) : tcp::Interest? { return $want; }
+    public const function watched(const tcp::Poller& $by) : void { }
+    public const function unwatched(const tcp::Poller& $by) : void { }
+}
+
+#[group: "outbound"]
+test room_that_is_never_there_still_ends_at_the_send_timeout {
+    LyingLink $sends = LyingLink();
+    LyingLink $flushes = LyingLink();
+    tcp::Link $sending = $sends;
+    tcp::Link $flushing = $flushes;
+    time::instant $from = time::instant::now();
+    thread::task<bool> $flushed = guard thread::spawn(function() : bool {
+        return http::flushAll($flushing);
+    }) else ($e) {
+        die($e->message());
+    }
+    isize $sent = http::sendRange($sending, 'hello', 0, 5);
+    bool $out = $flushed->wait();
+    time::duration $took = $from->elapsed();
+
+    assert($sent == -1 && !$out, 'both give up');
+    assert($took >= time::duration::secs(9) && $took < time::duration::secs(15), 'after the send timeout');
+    assert($sends->asked->load() < 20000 && $flushes->asked->load() < 20000, 'without spinning');
 }
